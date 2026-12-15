@@ -2,6 +2,7 @@
 (or plain: python3 test_inventory.py)"""
 
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -662,6 +663,72 @@ class TestUnitConversion(unittest.TestCase):
         finally:
             inventory_db.PROVIDERS = saved
         self.assertEqual(info["size"], "1 oz")
+
+
+class TestGS1AndGpc(unittest.TestCase):
+    """GTIN-14 zero-padding, GS1 lookup URL and the GPC category field."""
+
+    def test_gtin14_zero_pads_upc_a(self):
+        self.assertEqual(inventory_db.gtin14("850077328084"), "00850077328084")
+        self.assertEqual(inventory_db.gtin14("0850077328084"), "00850077328084")
+        self.assertEqual(inventory_db.gtin14("00850077328084"), "00850077328084")
+        self.assertEqual(inventory_db.gtin14(" 850077328084 "), "00850077328084")
+        self.assertEqual(inventory_db.gtin14(""), "")
+
+    def test_gs1_verified_url_uses_gtin14(self):
+        self.assertEqual(
+            inventory_db.gs1_verified_url("850077328084"),
+            "https://www.gs1.org/services/verified-by-gs1/results"
+            "?gtin=00850077328084")
+
+    def test_gpc_category_stored_edited_and_searchable(self):
+        self.assertIn("gpc_category", inventory_db.ALL_FIELDS)
+        self.assertIn("gpc_category", inventory_db.EDITABLE_FIELDS)
+        with tempfile.TemporaryDirectory() as tmp:
+            db = InventoryDB(os.path.join(tmp, "test.db"))
+            try:
+                db.record_scan("850077328084", {
+                    "title": "Test Chips",
+                    "gpc_category": "Chips/Crisps/Snack Fries",
+                    "lookup_status": "found"}, ["test"], 1)
+                row = db.get("850077328084")
+                self.assertEqual(row["gpc_category"],
+                                 "Chips/Crisps/Snack Fries")
+                self.assertEqual(
+                    [r["upc"] for r in db.search("Snack Fries")],
+                    ["850077328084"])
+                db.update_fields("850077328084",
+                                 {"gpc_category": "Salty Snacks"})
+                self.assertEqual(db.get("850077328084")["gpc_category"],
+                                 "Salty Snacks")
+                self.assertIsNone(db.update_fields("missing",
+                                                   {"gpc_category": "x"}))
+            finally:
+                db.close()
+
+    def test_old_database_gains_gpc_category_column(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "old.db")
+            con = sqlite3.connect(path)
+            con.execute("CREATE TABLE products (upc TEXT PRIMARY KEY, "
+                        "title TEXT DEFAULT '', quantity_on_hand INTEGER "
+                        "DEFAULT 0, last_scanned_at TEXT DEFAULT '', "
+                        "created_at TEXT DEFAULT '', updated_at TEXT DEFAULT '')")
+            con.execute("INSERT INTO products (upc, title, quantity_on_hand) "
+                        "VALUES ('012000161155', 'Old product', 1)")
+            con.commit()
+            con.close()
+            db = InventoryDB(path)
+            try:
+                row = db.get("012000161155")
+                self.assertIn("gpc_category", row)
+                self.assertEqual(row["gpc_category"], "")
+                db.update_fields("012000161155",
+                                 {"gpc_category": "Chips/Crisps/Snack Fries"})
+                self.assertEqual(db.get("012000161155")["gpc_category"],
+                                 "Chips/Crisps/Snack Fries")
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":

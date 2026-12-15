@@ -175,6 +175,31 @@ metric part (`170 g / 6 Oz` → `6 oz`, `5 oz (142 g)` → `5 oz`,
 only applies to imported lookup data — manual edits are kept exactly as you
 type them.
 
+### GS1 Verified lookup (GTIN-14 correction, manual assist)
+
+GS1's public **Verified by GS1** search on gs1.org is not a keyless API:
+queries sit behind a Terms-of-Use dialog and Google reCAPTCHA (max 30
+queries per 24 h), and programmatic API access is only sold through GS1
+member organisations. So the app cannot query GS1 automatically — but it
+does the GTIN correction for you:
+
+- A UPC-A that GS1 matches as GTIN-14 is zero-padded automatically:
+  `850077328084` → `00850077328084`. `gtin14()` / `gs1_verified_url()` in
+  `inventory_db.py` produce the canonical form.
+- When no provider finds a code, the Activity Log (GUI) and the CLI print
+  the GS1 link for the padded GTIN:
+  `https://www.gs1.org/services/verified-by-gs1/results?gtin=00850077328084`
+- **GS1 lookup ↗** in the product details window opens that page in your
+  browser (accept the terms / solve the captcha to see brand, product
+  description, net content and the global product category).
+- Log the GS1 **Global product category (GPC)** in the **GS1 category
+  (GPC)** field of the details window — it lives in the `gpc_category`
+  column (searchable, exported to CSV/JSON) alongside the provider
+  `category` for cross-referencing. Older databases gain the column
+  automatically when opened.
+- CLI: `python3 barcode_scanner.py --gs1 850077328084` (or `gs1 <code>` at
+  the interactive prompt) prints the same URL.
+
 If no source knows the code (or the network is down), the scan is still
 saved with `lookup_status = not_found` and the quantity incremented.
 Re-scan the item later (or use **Re-lookup selected**) and the details fill

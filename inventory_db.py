@@ -418,6 +418,32 @@ def lookup_and_report(code: str) -> tuple[dict, list[str]]:
 
 
 # --------------------------------------------------------------------------
+# GS1 Verified lookup (manual assist + GTIN normalization)
+# --------------------------------------------------------------------------
+
+def gtin14(code: str) -> str:
+    """Canonical GTIN-14 for a code: digits only, left-padded with zeros.
+
+    This is the "leading 00" correction GS1 applies before matching a
+    product: UPC-A 850077328084 becomes GTIN-14 00850077328084. Returns
+    "" if the input contains no digits.
+    """
+    digits = re.sub(r"\D", "", code or "")
+    return digits[-14:].zfill(14) if digits else ""
+
+
+def gs1_verified_url(code: str) -> str:
+    """Public GS1 "Verified by GS1" results page URL for a code.
+
+    The page is interactive (Terms of Use + Google reCAPTCHA, 30 free
+    queries per 24 h), so it is a manual browser lookup rather than an
+    automated provider. The GTIN is zero-padded to GTIN-14 for the query.
+    """
+    return ("https://www.gs1.org/services/verified-by-gs1/results"
+            f"?gtin={gtin14(code)}")
+
+
+# --------------------------------------------------------------------------
 # Database
 # --------------------------------------------------------------------------
 
@@ -429,6 +455,7 @@ CREATE TABLE IF NOT EXISTS products (
     manufacturer     TEXT DEFAULT '',
     description      TEXT DEFAULT '',
     category         TEXT DEFAULT '',
+    gpc_category     TEXT DEFAULT '',            -- GS1 Global Product Category
     size             TEXT DEFAULT '',
     model            TEXT DEFAULT '',
     color            TEXT DEFAULT '',
@@ -450,20 +477,21 @@ CREATE TABLE IF NOT EXISTS products (
 """
 
 TEXT_FIELDS = ("title", "brand", "manufacturer", "description", "category",
-               "size", "model", "color", "image_url", "currency",
-               "serving_size", "allergens", "ingredients", "nutriments")
+               "gpc_category", "size", "model", "color", "image_url",
+               "currency", "serving_size", "allergens", "ingredients",
+               "nutriments")
 
 ALL_FIELDS = ("upc", "title", "brand", "manufacturer", "description",
-              "category", "size", "model", "color", "image_url",
-              "lowest_price", "highest_price", "currency", "serving_size",
-              "allergens", "ingredients", "nutriments", "lookup_status",
-              "lookup_sources", "quantity_on_hand", "last_scanned_at",
-              "created_at", "updated_at")
+              "category", "gpc_category", "size", "model", "color",
+              "image_url", "lowest_price", "highest_price", "currency",
+              "serving_size", "allergens", "ingredients", "nutriments",
+              "lookup_status", "lookup_sources", "quantity_on_hand",
+              "last_scanned_at", "created_at", "updated_at")
 
 # Columns a user may edit by hand from the product-details dialog.
 EDITABLE_FIELDS = ("title", "brand", "manufacturer", "description",
-                   "category", "size", "model", "color", "image_url",
-                   "lowest_price", "highest_price", "currency",
+                   "category", "gpc_category", "size", "model", "color",
+                   "image_url", "lowest_price", "highest_price", "currency",
                    "serving_size", "allergens", "ingredients",
                    "nutriments", "quantity_on_hand")
 
@@ -738,9 +766,18 @@ class InventoryDB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         with self._lock:
             self.conn.execute(SCHEMA)
+            self._migrate_columns()
             self.conn.commit()
 
     # -- internal helpers -------------------------------------------------
+    def _migrate_columns(self) -> None:
+        """Add columns introduced after an older database was created."""
+        cols = {row["name"] for row in
+                self.conn.execute("PRAGMA table_info(products)")}
+        if "gpc_category" not in cols:
+            self.conn.execute(
+                "ALTER TABLE products ADD COLUMN gpc_category TEXT DEFAULT ''")
+
     @staticmethod
     def _now() -> str:
         return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -768,16 +805,18 @@ class InventoryDB:
                 self.conn.execute(
                     """INSERT INTO products
                        (upc, title, brand, manufacturer, description, category,
-                        size, model, color, image_url, lowest_price, highest_price,
-                        currency, serving_size, allergens, ingredients, nutriments,
-                        lookup_status, lookup_sources, quantity_on_hand,
-                        last_scanned_at, created_at, updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        gpc_category, size, model, color, image_url,
+                        lowest_price, highest_price, currency, serving_size,
+                        allergens, ingredients, nutriments, lookup_status,
+                        lookup_sources, quantity_on_hand, last_scanned_at,
+                        created_at, updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (code,
                      values["title"], values["brand"], values["manufacturer"],
-                     values["description"], values["category"], values["size"],
-                     values["model"], values["color"], values["image_url"],
-                     lowest, highest, values["currency"], values["serving_size"],
+                     values["description"], values["category"],
+                     values["gpc_category"], values["size"], values["model"],
+                     values["color"], values["image_url"], lowest, highest,
+                     values["currency"], values["serving_size"],
                      values["allergens"], values["ingredients"],
                      values["nutriments"],
                      (info or {}).get("lookup_status", "not_found"),
@@ -885,17 +924,17 @@ class InventoryDB:
         return dict(row) if row else None
 
     def search(self, query: str = "", limit: int = 500) -> list[dict]:
-        """Substring search across upc/title/brand/category. Empty query
-        returns the most recently scanned products first."""
+        """Substring search across upc/title/brand/category/GS1 category.
+        Empty query returns the most recently scanned products first."""
         like = f"%{query.strip()}%"
         with self._lock:
             if query.strip():
                 rows = self.conn.execute(
                     """SELECT * FROM products
                        WHERE upc LIKE ? OR title LIKE ? OR brand LIKE ?
-                          OR category LIKE ?
+                          OR category LIKE ? OR gpc_category LIKE ?
                        ORDER BY last_scanned_at DESC LIMIT ?""",
-                    (like, like, like, like, limit)).fetchall()
+                    (like, like, like, like, like, limit)).fetchall()
             else:
                 rows = self.conn.execute(
                     "SELECT * FROM products ORDER BY last_scanned_at DESC "

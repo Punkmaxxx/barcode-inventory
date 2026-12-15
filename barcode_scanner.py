@@ -32,8 +32,8 @@ import json
 from pathlib import Path
 
 from inventory_db import (ALL_FIELDS, DatabaseRegistry, InventoryDB,
-                          display_label, is_valid_gtin, lookup_and_report,
-                          normalize_code, slugify)
+                          display_label, gs1_verified_url, is_valid_gtin,
+                          lookup_and_report, normalize_code, slugify)
 
 HELP = """Commands:
   <UPC/EAN digits>        record a scan (looks up product info if new/unknown)
@@ -43,6 +43,7 @@ HELP = """Commands:
   qty <code> <number>     set quantity on hand
   delete <code>           remove a product
   refresh <code>          re-fetch online product info (quantity unchanged)
+  gs1 <code>              print the GS1 Verified lookup URL (GTIN-14 padded)
   export <file.csv|json>  export the current database
   databases               list all labeled databases with their totals
   new <label>             create (if needed) and switch to a labeled database
@@ -55,6 +56,7 @@ USAGE = {
     "qty": "qty <code> <number>",
     "delete": "delete <code>",
     "refresh": "refresh <code>",
+    "gs1": "gs1 <code>",
     "export": "export <file.csv|file.json>",
     "new": "new <label>",
     "use": "use <label>",
@@ -92,9 +94,12 @@ def process_code(db: InventoryDB, code: str) -> dict | None:
             parts.append(f"size: {rec['size']}")
         if rec["category"]:
             parts.append(f"category: {rec['category']}")
+        if rec["gpc_category"]:
+            parts.append(f"GS1 category: {rec['gpc_category']}")
         print("  " + " | ".join(parts))
     else:
         print("  no online match - saved as unknown (re-scan later to retry)")
+        print(f"  GS1 manual lookup: {gs1_verified_url(code)}")
     return rec
 
 
@@ -229,6 +234,8 @@ def interactive(db: InventoryDB, registry: DatabaseRegistry | None = None,
             print(f"  deleted {code}" if db.delete(code) else f"  {code} not found")
         elif cmd == "refresh" and len(parts) == 2:
             refresh_code(db, parts[1])
+        elif cmd == "gs1" and len(parts) == 2:
+            print(f"  {gs1_verified_url(parts[1])}")
         elif cmd == "export" and len(parts) == 2:
             export_db(db, parts[1])
         elif cmd == "databases":
@@ -283,12 +290,19 @@ def main() -> None:
                         help="list all labeled databases with totals and exit")
     parser.add_argument("--search", metavar="TEXT",
                         help="search products and exit")
+    parser.add_argument("--gs1", metavar="CODE",
+                        help="print the GS1 Verified lookup URL (GTIN-14 "
+                             "zero-padded) for CODE and exit")
     parser.add_argument("codes", nargs="*",
                         help="UPC/EAN codes to record in one-shot mode")
     args = parser.parse_args()
 
     if args.db and args.label:
         parser.error("--db and --label cannot be used together")
+
+    if args.gs1:
+        print(gs1_verified_url(args.gs1))
+        return
 
     registry = DatabaseRegistry()
     if args.databases:

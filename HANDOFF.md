@@ -18,7 +18,18 @@
 ## Current state (handoff snapshot)
 
 - Working tree clean on `main`; README/HANDOFF updated.
-- `python3 -m unittest test_inventory`: **57/57 tests pass**.
+- `python3 -m unittest test_inventory`: **61/61 tests pass**.
+- **GS1 assist + GPC category** (2026-12-15) — GS1's public Verified by GS1
+  search is NOT automatable (Google reCAPTCHA + Terms; official API only via
+  GS1 member orgs — verified 2026-12-15, don't try to scrape it). Helpers
+  `gtin14(code)` (digits, left-padded to 14: UPC-A 850077328084 →
+  00850077328084) and `gs1_verified_url(code)` in inventory_db.py feed a
+  manual assist: detail popover button "GS1 lookup ↗" opens the results
+  URL, not-found log lines include the link, CLI `--gs1 CODE` / `gs1 <code>`
+  print it. New `gpc_category` column (TEXT, default '') in SCHEMA, TEXT_FIELDS,
+  ALL_FIELDS, EDITABLE_FIELDS; `InventoryDB._migrate_columns()` ALTERs
+  existing DBs on open; details form has "GS1 category (GPC)" entry; search
+  matches it; export includes it; CLI found-line shows it when set.
 - **Metric→English conversion on import** (2026-12-15) — `to_english_measures()`
   (+ `grams_to_imperial()` / `ml_to_floz()`) in inventory_db.py converts
   imported `size` / `serving_size` to US units inside `lookup_chain()` on a
@@ -163,6 +174,14 @@ python3 -m unittest test_inventory -v                # tests
   `updated_at`. The details dialog (`DetailPopover`) collects values from
   its entries/text areas (`vars` / `text_widgets`), validates, and calls
   `on_save(upc, fields) -> (ok, row_or_error)`.
+- GS1 Verified assist: `gs1_verified_url(code)` (zero-pads to GTIN-14) is
+  for manual browser lookup only — gs1.org results are behind a Terms cookie
+  + Google reCAPTCHA (sitekey in the form, ~30 queries/24 h) and the
+  official Registry Platform/GTIN Check APIs need GS1 member credentials.
+  `gtin14()` normalizes any scanned code for the URL. The `gpc_category`
+  column holds the GS1 Global Product Category for cross-referencing (add
+  new columns via `_migrate_columns()` ALTER TABLE so old DBs upgrade on
+  open, and extend TEXT_FIELDS + ALL_FIELDS + EDITABLE_FIELDS together).
 - Unit conversion (import): `to_english_measures(text, bare_grams=False)`
   in inventory_db.py is called by `lookup_chain()` for an imported `size`
   (`bare_grams=True`) and `serving_size`. Never convert manual edits

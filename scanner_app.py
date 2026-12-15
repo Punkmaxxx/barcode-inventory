@@ -37,8 +37,8 @@ import tkinter.font as tkfont
 
 from inventory_db import (ALL_FIELDS, DEFAULT_DATABASE_LABEL,
                           DatabaseRegistry, InventoryDB, display_label,
-                          is_valid_gtin, lookup_chain, normalize_code,
-                          slugify)
+                          gs1_verified_url, is_valid_gtin, lookup_chain,
+                          normalize_code, slugify)
 
 try:  # pillow is optional - details window still shows the image URL
     from PIL import Image, ImageTk
@@ -317,12 +317,11 @@ class DetailPopover(tk.Toplevel):
         add_full("Product name", "title")
         add_pair(("Brand", "brand"), ("Size", "size"))
         add_pair(("Manufacturer", "manufacturer"), ("Category", "category"))
-        add_pair(("Model", "model"), ("Color", "color"))
-        add_pair(("Quantity on hand", "quantity_on_hand"),
-                 ("Currency", "currency"))
-        add_pair(("Lowest price", "lowest_price"),
-                 ("Highest price", "highest_price"))
-        add_pair(("Serving size", "serving_size"), None)
+        add_pair(("GS1 category (GPC)", "gpc_category"), ("Model", "model"))
+        add_pair(("Color", "color"), ("Quantity on hand", "quantity_on_hand"))
+        add_pair(("Currency", "currency"), ("Lowest price", "lowest_price"))
+        add_pair(("Highest price", "highest_price"),
+                 ("Serving size", "serving_size"))
         add_full("Image URL", "image_url")
         add_full("Description", "description", "text", 2)
         add_full("Allergens", "allergens", "text", 2)
@@ -350,6 +349,10 @@ class DetailPopover(tk.Toplevel):
             self._mac_button(btn_row, "Re-lookup",
                              lambda: self._do_refresh()).pack(
                 side="left", padx=(0, 8))
+        self._mac_button(
+            btn_row, "GS1 lookup ↗",
+            lambda: webbrowser.open(gs1_verified_url(self.row["upc"]))
+        ).pack(side="left", padx=(0, 8))
         self._mac_button(btn_row, "Close", self.destroy).pack(side="right")
 
         # Optional thumbnail (fetched in a thread; Pillow only)
@@ -1408,7 +1411,8 @@ class ScannerApp:
                 else:
                     extra = f" ({note})" if note else ""
                     self._log(f"{code}: no online match{extra} — saved as unknown "
-                              f"[qty {rec['quantity_on_hand']}] (re-scan later to retry)")
+                              f"[qty {rec['quantity_on_hand']}] (re-scan later to "
+                              f"retry) · GS1: {gs1_verified_url(code)}")
                 self.refresh_list(prefer_code=code)
                 self._update_queue_status()
         except queue.Empty:
