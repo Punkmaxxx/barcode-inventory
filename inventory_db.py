@@ -57,6 +57,143 @@ def normalize_code(raw: str) -> str:
 
 
 # --------------------------------------------------------------------------
+# Unit conversion: metric -> English/US customary units for imported sizes
+# --------------------------------------------------------------------------
+
+OZ_GRAMS = 28.349523125      # 1 oz in grams
+LB_GRAMS = 453.59237         # 1 lb in grams
+FLOZ_ML = 29.5735295625      # 1 US fl oz in millilitres
+
+_METRIC_UNITS = r'(?:mg|kg|grams?|ml|cl|dl|liters?|litres?|g|l)'
+_ENGLISH_MEASURE = re.compile(
+    r'(?<![\w.])(\d+(?:\.\d+)?)\s*(fl\.?\s*oz|ounces?|oz|lbs?|pounds?)\b\.?',
+    re.I)
+_METRIC_MEASURE = re.compile(
+    r'(?<![\w.])(\d+(?:\.\d+)?)\s*((?:mg|kg|grams?|ml|cl|dl|liters?|litres?|g|l))\b',
+    re.I)
+_PAREN_METRIC = re.compile(
+    r'\s*\(\s*\d+(?:\.\d+)?\s*' + _METRIC_UNITS + r'\s*\)', re.I)
+_SLASH_METRIC_AFTER = re.compile(
+    r'\s*/\s*\d+(?:\.\d+)?\s*' + _METRIC_UNITS + r'\b', re.I)
+_SLASH_METRIC_BEFORE = re.compile(
+    r'(?<![\w.])\d+(?:\.\d+)?\s*' + _METRIC_UNITS + r'\b\s*/\s*', re.I)
+_BARE_NUMBER = re.compile(r'^\s*(\d+(?:\.\d+)?)\s*$')
+
+
+def _fmt_number(value: float) -> str:
+    if abs(value - round(value)) < 1e-9:
+        return str(int(round(value)))
+    return f"{value:.2f}".rstrip("0").rstrip(".")
+
+
+def grams_to_imperial(grams: float) -> str:
+    """Format a gram weight in US/English units ('1 oz', '7.2 oz', '1.1 lb').
+
+    Rounds to the nearest 0.5 oz when within 1.5% (so 28 g -> 1 oz,
+    170 g -> 6 oz, 226.8 g -> 8 oz), otherwise to one decimal; 16 oz or more
+    becomes pounds.
+    """
+    oz = grams / OZ_GRAMS
+    snapped = round(oz * 2) / 2
+    if snapped > 0 and abs(oz - snapped) <= 0.015 * snapped:
+        oz = snapped
+    else:
+        oz = round(oz, 1)
+    if oz >= 16:
+        lb = grams / LB_GRAMS
+        snapped_lb = round(lb * 4) / 4
+        if snapped_lb > 0 and abs(lb - snapped_lb) <= 0.015 * snapped_lb:
+            lb = snapped_lb
+        else:
+            lb = round(lb, 1)
+        return f"{_fmt_number(lb)} lb"
+    return f"{_fmt_number(oz)} oz"
+
+
+def ml_to_floz(ml: float) -> str:
+    """Format a millilitre volume in US/English units ('11.2 fl oz')."""
+    floz = ml / FLOZ_ML
+    if floz >= 128:  # 1 US gallon
+        gal = ml / (FLOZ_ML * 128)
+        snapped = round(gal * 4) / 4
+        if snapped > 0 and abs(gal - snapped) <= 0.015 * snapped:
+            gal = snapped
+        else:
+            gal = round(gal, 2)
+        return f"{_fmt_number(gal)} gal"
+    return f"{_fmt_number(round(floz, 1))} fl oz"
+
+
+def _metric_to_imperial(value: float, unit: str) -> str:
+    unit = unit.lower()
+    if unit in ("mg", "g", "gram", "grams", "kg"):
+        grams = {"mg": value / 1000, "g": value, "gram": value,
+                 "grams": value, "kg": value * 1000}[unit]
+        return grams_to_imperial(grams)
+    ml = {"ml": value, "cl": value * 10, "dl": value * 100,
+          "l": value * 1000, "liter": value * 1000, "liters": value * 1000,
+          "litre": value * 1000, "litres": value * 1000}[unit]
+    return ml_to_floz(ml)
+
+
+def _canonical_english(m: re.Match) -> str:
+    num = _fmt_number(float(m.group(1)))
+    unit = m.group(2).lower().replace(".", "").replace(" ", "")
+    if unit == "floz":
+        return f"{num} fl oz"
+    if unit in ("oz", "ounce", "ounces"):
+        return f"{num} oz"
+    return f"{num} lb"
+
+
+def to_english_measures(text: str, bare_grams: bool = False) -> str:
+    """Convert metric weights/volumes in a size or serving string to US units.
+
+    Examples: "500 g" -> "17.5 oz", "330 ml" -> "11.2 fl oz",
+    "170 g / 6 Oz" -> "6 oz", "5 oz (142 g)" -> "5 oz",
+    "1 portion (30 g)" -> "1 portion (1.1 oz)", "2 L" -> "67.6 fl oz".
+    Strings that already carry an English measure are normalised and lose
+    their redundant metric part; already-English strings are idempotent.
+    With bare_grams=True a plain number (e.g. "28" from OFF
+    serving_quantity) is treated as grams.
+    """
+    s = (text or "").strip()
+    if not s:
+        return s
+    s = re.sub(r'\bONZ\b', 'oz', s, flags=re.I)
+    if _ENGLISH_MEASURE.search(s):
+        s = re.sub(r'\s*\(\s*\d+(?:\.\d+)?\s*' + _METRIC_UNITS + r'\s*/\s*',
+                   ' (', s, flags=re.I)
+        s = _PAREN_METRIC.sub("", s)
+        s = _SLASH_METRIC_AFTER.sub("", s)
+        s = _SLASH_METRIC_BEFORE.sub("", s)
+        s = _METRIC_MEASURE.sub("", s)      # any leftover standalone metric
+        s = re.sub(r'\(\s*\)', '', s)
+        s = re.sub(r'[ \t]+', ' ', s).strip()
+        if (s.startswith("(") and s.endswith(")")
+                and s.count("(") == 1 and s.count(")") == 1):
+            s = s[1:-1].strip()
+        s = re.sub(r'^\s*[/|·]\s*', '', s)
+        s = re.sub(r'\s*[/|·]\s*$', '', s)
+        s = _ENGLISH_MEASURE.sub(_canonical_english, s)
+        s = re.sub(r'\s+about\s*$', '', s, flags=re.I)
+        s = re.sub(r'[ \t]+', ' ', s).strip()
+    s = _METRIC_MEASURE.sub(
+        lambda m: _metric_to_imperial(float(m.group(1)), m.group(2)), s)
+    s = re.sub(r'[ \t]+', ' ', s).strip()
+    m = re.fullmatch(r'(.+?)\s*\(\s*(.+?)\s*\)', s)
+    if m and m.group(1) == m.group(2):
+        s = m.group(1)
+    if bare_grams:
+        bm = _BARE_NUMBER.fullmatch(s)
+        if bm:
+            v = float(bm.group(1))
+            if 5 <= v <= 5000:
+                s = grams_to_imperial(v)
+    return s
+
+
+# --------------------------------------------------------------------------
 # Online lookup
 # --------------------------------------------------------------------------
 
@@ -262,6 +399,13 @@ def lookup_chain(code: str) -> tuple[dict, list[str], bool]:
         error_streak = 0
         if status == "found":
             info = dict(fields)
+            # Imported weights/measures always land in English/US units.
+            if info.get("size"):
+                info["size"] = to_english_measures(str(info["size"]),
+                                                   bare_grams=True)
+            if info.get("serving_size"):
+                info["serving_size"] = to_english_measures(
+                    str(info["serving_size"]))
             info["lookup_status"] = "found"
             return info, [name], had_error
     return {"lookup_status": "not_found"}, hits, had_error

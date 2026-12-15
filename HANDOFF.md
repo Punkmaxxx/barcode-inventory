@@ -18,7 +18,27 @@
 ## Current state (handoff snapshot)
 
 - Working tree clean on `main`; README/HANDOFF updated.
-- `python3 -m unittest test_inventory`: **46/46 tests pass**.
+- `python3 -m unittest test_inventory`: **57/57 tests pass**.
+- **Metric→English conversion on import** (2026-12-15) — `to_english_measures()`
+  (+ `grams_to_imperial()` / `ml_to_floz()`) in inventory_db.py converts
+  imported `size` / `serving_size` to US units inside `lookup_chain()` on a
+  provider hit (`size` with `bare_grams=True` so OFF `serving_quantity`
+  numbers like "28" become "1 oz"). Rules: oz = g/28.349523125 snapped to
+  nearest 0.5 oz within 1.5% else 1 decimal; ≥16 oz → lb (snap 0.25 lb);
+  ml → fl oz (1 decimal), ≥128 fl oz → gal; combined metric+English
+  strings keep the normalised English value; already-English is
+  idempotent. Only the lookup path converts — manual `update_fields` edits
+  are preserved verbatim; `nutriments` (per-100 g facts) are never touched.
+  The existing Chips database was migrated with the same rules (103 sizes,
+  125 serving sizes; backup in databases/backups/).
+- **Sortable table headings** (2026-12-15) — clicking a column heading in the
+  product table sorts by that column (first click ascending ▲, click again
+  descending ▼; switching columns starts ascending). `sort_rows()` in
+  scanner_app.py handles the ordering (text columns case-insensitive,
+  `qty` numeric, `status` by lookup_status); `refresh_list()` applies
+  `self._sort_col` / `self._sort_desc` so the sort survives scans, edits
+  and searches. Heading text carries the ▲/▼ indicator via
+  `_update_heading_indicators()`; selection is kept across a re-sort.
 - **Linear lookup chain + FIFO queue** (2026-12-15) — `inventory_db.lookup_chain()`
   tries `PROVIDERS` in order (openfoodfacts → openbeautyfacts →
   openpetfoodfacts → openproductsfacts → upcitemdb → opengtindb →
@@ -143,6 +163,14 @@ python3 -m unittest test_inventory -v                # tests
   `updated_at`. The details dialog (`DetailPopover`) collects values from
   its entries/text areas (`vars` / `text_widgets`), validates, and calls
   `on_save(upc, fields) -> (ok, row_or_error)`.
+- Unit conversion (import): `to_english_measures(text, bare_grams=False)`
+  in inventory_db.py is called by `lookup_chain()` for an imported `size`
+  (`bare_grams=True`) and `serving_size`. Never convert manual edits
+  (`update_fields`) or `nutriments` JSON. The conversion is idempotent, so
+  re-running it on stored English data is a no-op. Add volume handling via
+  `_METRIC_UNITS`/`ml_to_floz`; remember `_METRIC_MEASURE` needs a
+  capturing unit group (group 2) — a non-capturing group breaks
+  `_metric_to_imperial(float(m.group(1)), m.group(2))`.
 - Lookup robustness: `lookup_chain()` is the linear fallback (first hit
   wins; providers return `("found"|"not_found", fields)` or raise; 2 errors
   in a row ⇒ assume offline and stop; `had_error` tells the queue worker to
@@ -152,6 +180,12 @@ python3 -m unittest test_inventory -v                # tests
   rapid scanning will overlap/rate-limit lookups. `_poll_results` reads
   results `(code, info, hits, note, generation)` and applies the pending
   `_inflight` delta as the quantity increment.
+- Sorting: `ScannerApp._sort_by(col)` is wired to every `tree.heading(...,
+  command=...)`. `_sort_col` / `_sort_desc` live on the app; `refresh_list()`
+  passes the fetched rows through `sort_rows(rows, col, desc)` before
+  inserting them, and `_update_heading_indicators()` appends `▲`/`▼` to the
+  active heading. Keep the sort applied in `refresh_list` or the list will
+  reset to scan order whenever a scan/edit refreshes it.
 - Switching databases in the GUI while a lookup is in flight must drop the
   result rather than write it into the wrong DB.
 

@@ -169,6 +169,30 @@ def is_rapid_sequence(times, max_gap: float = 0.08) -> bool:
     return all(b - a <= max_gap for a, b in zip(times, times[1:]))
 
 
+# ── Table sorting ────────────────────────────────────────────────────
+
+SORT_KEYS = {
+    "upc": lambda r: (r.get("upc") or "").lower(),
+    "title": lambda r: (r.get("title") or "").lower(),
+    "brand": lambda r: (r.get("brand") or "").lower(),
+    "category": lambda r: (r.get("category") or "").lower(),
+    "size": lambda r: (r.get("size") or "").lower(),
+    "qty": lambda r: int(r.get("quantity_on_hand") or 0),
+    "status": lambda r: (r.get("lookup_status") or "").lower(),
+}
+
+
+def sort_rows(rows, column, descending=False):
+    """Return product rows sorted by a table column (case-insensitive, stable).
+
+    Unknown columns return a shallow copy unchanged.
+    """
+    key = SORT_KEYS.get(column)
+    if key is None:
+        return list(rows)
+    return sorted(rows, key=key, reverse=descending)
+
+
 # ── Product detail popover ───────────────────────────────────────────
 
 class DetailPopover(tk.Toplevel):
@@ -782,6 +806,8 @@ class ScannerApp:
         self._buf: list[str] = []
         self._times: list[float] = []
         self._last_scan = (None, 0.0)
+        self._sort_col: str | None = None
+        self._sort_desc: bool = False
         self._build_ui()
         self.root.bind_all("<Key>", self._on_global_key)
         self.root.after(120, self._poll_results)
@@ -943,14 +969,16 @@ class ScannerApp:
         cols = ("upc", "title", "brand", "category", "size", "qty", "status")
         headings = ("UPC/EAN", "Product", "Brand", "Category", "Size", "Qty",
                     "Lookup")
-        widths = (150, 320, 170, 200, 100, 55, 90)
+        widths = (135, 270, 130, 160, 80, 60, 100)
         self.tree = ttk.Treeview(table_frame, columns=cols,
                                  show="headings", height=14, style="Treeview")
+        self._col_headings = dict(zip(cols, headings))
         for col, head, w in zip(cols, headings, widths):
-            self.tree.heading(col, text=head)
+            self.tree.heading(col, text=head,
+                              command=lambda c=col: self._sort_by(c))
             self.tree.column(col, width=w, anchor="w")
-        self.tree.column("qty", anchor="center", width=55)
-        self.tree.column("status", anchor="center", width=90)
+        self.tree.column("qty", anchor="center", width=60)
+        self.tree.column("status", anchor="center", width=100)
 
         scroll = ttk.Scrollbar(table_frame, orient="vertical",
                                command=self.tree.yview)
@@ -1013,6 +1041,8 @@ class ScannerApp:
     def refresh_list(self, prefer_code: str | None = None) -> None:
         query = self.search_var.get() if hasattr(self, "search_var") else ""
         rows = self.db.search(query, limit=1000)
+        if self._sort_col:
+            rows = sort_rows(rows, self._sort_col, self._sort_desc)
         for iid in self.tree.get_children():
             self.tree.delete(iid)
         for idx, r in enumerate(rows):
@@ -1026,6 +1056,28 @@ class ScannerApp:
             self.tree.focus(prefer_code)
             self.tree.see(prefer_code)
         self.update_stats()
+
+    # ------------------------------------------------------------------
+    # Column sorting (heading click: ascending first, again: descending)
+    # ------------------------------------------------------------------
+    def _sort_by(self, column: str) -> None:
+        if self._sort_col == column:
+            self._sort_desc = not self._sort_desc   # second click flips it
+        else:
+            self._sort_col = column
+            self._sort_desc = False                 # new column starts ascending
+        self._update_heading_indicators()
+        selected = self._selected_code()
+        self.refresh_list(prefer_code=selected)
+        if not selected:
+            self.tree.yview_moveto(0)
+
+    def _update_heading_indicators(self) -> None:
+        for col, base in self._col_headings.items():
+            arrow = ""
+            if col == self._sort_col:
+                arrow = "  ▼" if self._sort_desc else "  ▲"
+            self.tree.heading(col, text=base + arrow)
 
     def _selected_code(self) -> str | None:
         sel = self.tree.selection()

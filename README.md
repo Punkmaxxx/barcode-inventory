@@ -91,7 +91,10 @@ UPC/title/brand/category, double-click a row for an **editable product
 details window** (every field is a text entry, **Save changes** writes back
 to SQLite; nutrition JSON, thumbnail, inline re-lookup), and action buttons for
 **Re-lookup**, **Quantity +1/−1**, **Delete**, and **Export CSV/JSON** via
-dropdown menu (the export filename follows the current label).
+dropdown menu (the export filename follows the current label). Click any
+column heading to sort the table — first click sorts ascending (▲), a
+second click sorts descending (▼); the chosen sort stays active as scans
+arrive and the list refreshes.
 
 ### CLI
 
@@ -160,6 +163,17 @@ simply moves on to the next source:
 The Open * Facts sources are unlimited and keyless, so they come first (and
 cover most groceries); UPCitemdb's small free daily quota is only spent when
 all of them miss. `lookup_sources` records which source answered.
+
+**Weights & measures are stored in English units.** When a lookup finds a
+product, its imported `size` and `serving_size` are converted automatically
+from metric to US customary units before they reach the database — e.g.
+`28 g` → `1 oz`, `170 g` → `6 oz`, `330 ml` → `11.2 fl oz`, `2 L` →
+`67.6 fl oz`, `16 oz`-and-up → pounds (`3000 g` → `6.6 lb`). Strings that
+already carry an English measure are normalised and lose their redundant
+metric part (`170 g / 6 Oz` → `6 oz`, `5 oz (142 g)` → `5 oz`,
+`1 portion (30 g)` → `1 portion (1.1 oz)`). Conversion is idempotent and
+only applies to imported lookup data — manual edits are kept exactly as you
+type them.
 
 If no source knows the code (or the network is down), the scan is still
 saved with `lookup_status = not_found` and the quantity incremented.

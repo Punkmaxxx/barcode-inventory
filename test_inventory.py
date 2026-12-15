@@ -13,7 +13,7 @@ import inventory_db
 from inventory_db import (DEFAULT_DATABASE_LABEL, DatabaseRegistry,
                           InventoryDB, display_label, is_valid_gtin,
                           normalize_code, slugify)
-from scanner_app import is_rapid_sequence
+from scanner_app import is_rapid_sequence, sort_rows
 
 
 class TestGtinValidation(unittest.TestCase):
@@ -530,6 +530,138 @@ class TestLookupChain(unittest.TestCase):
         self.assertEqual(parsed["category"], "Beverages > Water")
         self.assertIsNone(inventory_db.parse_opengtindb("\nerror=5\n---\n"))
         self.assertIsNone(inventory_db.parse_opengtindb("\nerror=0\n---\n"))
+
+
+class TestTableSorting(unittest.TestCase):
+    ROWS = [
+        {"upc": "012000161155", "title": "water", "brand": "Acme",
+         "category": "Drinks", "size": "1 L", "quantity_on_hand": 3,
+         "lookup_status": "found"},
+        {"upc": "036000291452", "title": "Apple Juice", "brand": "beta",
+         "category": "Drinks", "size": "2 L", "quantity_on_hand": 10,
+         "lookup_status": "not_found"},
+        {"upc": "5449000000996", "title": "COLA", "brand": "", "category": "",
+         "size": "330 ml", "quantity_on_hand": 2, "lookup_status": "found"},
+    ]
+
+    def test_title_sort_asc_and_desc_is_case_insensitive(self):
+        asc = sort_rows(self.ROWS, "title", descending=False)
+        self.assertEqual([r["title"] for r in asc],
+                         ["Apple Juice", "COLA", "water"])
+        desc = sort_rows(self.ROWS, "title", descending=True)
+        self.assertEqual([r["title"] for r in desc],
+                         ["water", "COLA", "Apple Juice"])
+
+    def test_qty_sort_is_numeric_not_lexicographic(self):
+        asc = sort_rows(self.ROWS, "qty")
+        self.assertEqual([r["quantity_on_hand"] for r in asc], [2, 3, 10])
+        desc = sort_rows(self.ROWS, "qty", descending=True)
+        self.assertEqual([r["quantity_on_hand"] for r in desc], [10, 3, 2])
+
+    def test_brand_upc_status_sort_and_unknown_column(self):
+        self.assertEqual([r["brand"] for r in sort_rows(self.ROWS, "brand")],
+                         ["", "Acme", "beta"])
+        self.assertEqual([r["upc"] for r in sort_rows(self.ROWS, "upc")],
+                         ["012000161155", "036000291452", "5449000000996"])
+        self.assertEqual(
+            [r["lookup_status"] for r in sort_rows(self.ROWS, "status")],
+            ["found", "found", "not_found"])
+        unchanged = sort_rows(self.ROWS, "no-such-column", descending=True)
+        self.assertEqual(unchanged, self.ROWS)
+        self.assertIsNot(unchanged, self.ROWS)   # returns a copy
+
+
+class TestUnitConversion(unittest.TestCase):
+    """Imported weights/measures are converted metric -> English units."""
+
+    def test_grams_to_imperial(self):
+        g2o = inventory_db.grams_to_imperial
+        cases = {14.175: "0.5 oz", 28: "1 oz", 28.349: "1 oz", 30: "1.1 oz",
+                 141: "5 oz", 142: "5 oz", 170: "6 oz", 204: "7.2 oz",
+                 209: "7.4 oz", 212: "7.5 oz", 226.8: "8 oz", 286: "10 oz",
+                 368: "13 oz", 453.59237: "1 lb", 3000: "6.6 lb"}
+        for grams, expected in cases.items():
+            self.assertEqual(g2o(grams), expected, grams)
+
+    def test_ml_to_floz(self):
+        m2f = inventory_db.ml_to_floz
+        self.assertEqual(m2f(330), "11.2 fl oz")
+        self.assertEqual(m2f(355), "12 fl oz")
+        self.assertEqual(m2f(500), "16.9 fl oz")
+        self.assertEqual(m2f(1000), "33.8 fl oz")
+        self.assertEqual(m2f(2000), "67.6 fl oz")
+
+    def test_size_strings(self):
+        f = inventory_db.to_english_measures
+        cases = {
+            "28 g": "1 oz", "368g": "13 oz", "226.8 g": "8 oz",
+            "170 g / 6 Oz": "6 oz", "5 Oz / 140 g": "5 oz",
+            "5 oz (142 g)": "5 oz", "7 oz (198 g)": "7 oz",
+            "4.6oz (130g)": "4.6 oz", "7oz Bag": "7 oz Bag",
+            "Case of 8 X 5.6 Oz": "Case of 8 X 5.6 oz",
+            "8 Ounce": "8 oz", "12oz": "12 oz", "5oz.": "5 oz",
+            "8.00 oz": "8 oz", "16.9 fl oz": "16.9 fl oz",
+            "330 ml": "11.2 fl oz", "2 L": "67.6 fl oz",
+            "2 L (67.6 fl oz)": "67.6 fl oz",
+            "5XL": "5XL", "Pack of 1": "Pack of 1",
+        }
+        for src_text, expected in cases.items():
+            self.assertEqual(f(src_text), expected, src_text)
+
+    def test_bare_grams_only_when_requested(self):
+        f = inventory_db.to_english_measures
+        self.assertEqual(f("28", bare_grams=True), "1 oz")
+        self.assertEqual(f("28.349523125", bare_grams=True), "1 oz")
+        self.assertEqual(f("30", bare_grams=True), "1.1 oz")
+        self.assertEqual(f("1", bare_grams=True), "1")       # not a weight
+        self.assertEqual(f("28"), "28")                       # serving default
+
+    def test_serving_strings(self):
+        f = inventory_db.to_english_measures
+        cases = {
+            "1 portion (30 g)": "1 portion (1.1 oz)",
+            "8 chips (28 g)": "8 chips (1 oz)",
+            "1 serving (28 g) - 10 chips": "1 serving (1 oz) - 10 chips",
+            "1 ONZ (28 g)": "1 oz", "0.50 ONZ (14 g)": "0.5 oz",
+            "1/2 oz (14 g)": "1/2 oz", "1 oz about (28 g)": "1 oz",
+            "1oz (28g/about 8 chips)": "1 oz (about 8 chips)",
+            "28 g (28 g)": "1 oz",
+            "0.667 CUP | ABOUT (28 g)": "0.667 CUP | ABOUT (1 oz)",
+            "1 bottle (3000 g)": "1 bottle (6.6 lb)",
+        }
+        for src_text, expected in cases.items():
+            self.assertEqual(f(src_text), expected, src_text)
+
+    def test_conversion_is_idempotent(self):
+        f = inventory_db.to_english_measures
+        for s in ("1 oz", "7.2 oz", "1 portion (1 oz)", "6.6 lb",
+                  "16.9 fl oz", "7 oz Bag", "Case of 8 X 5.6 oz",
+                  "0.667 CUP | ABOUT (1 oz)", "1 oz (about 8 chips)"):
+            self.assertEqual(f(f(s)), s, s)
+
+    def test_lookup_chain_converts_imported_measures(self):
+        """Provider output with metric units is stored in English units."""
+        saved = inventory_db.PROVIDERS
+        inventory_db.PROVIDERS = [("p1", lambda code: ("found", {
+            "title": "Test Drink", "size": "2 L",
+            "serving_size": "1 bottle (330 ml)"}))]
+        try:
+            info, hits, had_error = inventory_db.lookup_chain("5449000000996")
+        finally:
+            inventory_db.PROVIDERS = saved
+        self.assertEqual(info["lookup_status"], "found")
+        self.assertEqual(info["size"], "67.6 fl oz")
+        self.assertEqual(info["serving_size"], "1 bottle (11.2 fl oz)")
+
+    def test_lookup_chain_converts_bare_serving_quantity_size(self):
+        saved = inventory_db.PROVIDERS
+        inventory_db.PROVIDERS = [("p1", lambda code: ("found", {
+            "title": "Chips", "size": "28"}))]
+        try:
+            info, hits, had_error = inventory_db.lookup_chain("012000161155")
+        finally:
+            inventory_db.PROVIDERS = saved
+        self.assertEqual(info["size"], "1 oz")
 
 
 if __name__ == "__main__":
