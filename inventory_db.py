@@ -194,6 +194,84 @@ def to_english_measures(text: str, bare_grams: bool = False) -> str:
 
 
 # --------------------------------------------------------------------------
+# Brand normalization (consistent spacing + capitalization on import)
+# --------------------------------------------------------------------------
+
+_BRAND_CONNECTORS = {"of", "and", "the", "for", "with", "in", "on", "at",
+                     "to", "a", "an", "by", "from"}
+_BRAND_ACRONYMS = {"usa", "uk", "eu", "us", "uae", "nyc", "bbq", "llc", "ltd",
+                   "inc", "plc", "gmbh", "sa", "nv", "ag", "bv", "ab", "oy",
+                   "co", "cpg", "tv"}
+
+
+def _cap_brand_letters(core: str) -> str:
+    """Title-case one alphabetic chunk, respecting acronyms/mixed-case names."""
+    letters = core.replace("'", "")
+    if not letters.isalpha():
+        return core
+    low = letters.lower()
+    if letters.isupper():
+        if low in _BRAND_ACRONYMS:
+            return core                      # USA, SA/NV, P&G ...
+        if 2 <= len(letters) <= 4 and not any(ch in low for ch in "aeiou"):
+            return core                      # consonant-only acronyms (NV, BBQ)
+    if not (letters.isupper() or letters.islower()
+            or re.fullmatch(r"[A-Z]{2,}[a-z]{1,2}", letters)):
+        return core                          # intentional camel case: LesserEvil
+    out, first = [], True
+    for ch in core:
+        if ch.isalpha():
+            out.append(ch.upper() if first else ch.lower())
+            first = False
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _title_brand_word(word: str) -> str:
+    m = re.match(r"^([^A-Za-z0-9]*)(.*?)([^A-Za-z0-9]*)$", word)
+    lead, core, tail = m.group(1), m.group(2), m.group(3)
+    if not core:
+        return word
+    bits = re.split(r"([-/])", core)
+    bits = [b if b in ("-", "/") else _cap_brand_letters(b) for b in bits]
+    return lead + "".join(bits) + tail
+
+
+def normalize_brand(value: str) -> str:
+    """Normalize brand text: tidy spacing + consistent Title Case.
+
+    - Whitespace (incl. NBSP/tabs/newlines) collapses and is trimmed.
+    - Curly apostrophes become straight ones ("Mark’s" -> "Mark's"); a stray
+      single-letter "s" after a word becomes "'s" ("Barbara s" -> "Barbara's").
+    - all-lower / ALL-CAPS words become Capitalized ("KETTLE BRAND" ->
+      "Kettle Brand", "living intentions" -> "Living Intentions"); short
+      all-caps acronyms stay upper ("SA/NV", "USA"); deliberate mixed-case
+      names are kept ("LesserEvil", "PopCorners"); "QUESt" (caps + 1-2
+      trailing lowercase) is treated as an ALL-CAPS typo -> "Quest".
+    - Hyphen/slash compounds are titled per part ("COCA-COLA" -> "Coca-Cola").
+    - Small connectors (of, and, the, for, with, ...) are lowercased except
+      as the first word ("Party Of" -> "Party of", "Snyder's of Hanover").
+    """
+    s = (value or "").replace("\u00a0", " ")
+    s = s.replace("\u2019", "'").replace("\u2018", "'")
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s:
+        return ""
+    s = re.sub(r"(?<=[A-Za-z0-9])\s+[sS]\b(?=\s|$|[,.\-/&])", "'s", s)
+    s = re.sub(r"\s+'", "'", s)
+    out = []
+    for i, w in enumerate(s.split(" ")):
+        if w in ("-", "/", "&", "|"):
+            out.append(w)
+        elif w.lower() in _BRAND_CONNECTORS and i > 0:
+            out.append(w.lower())
+        else:
+            out.append(_title_brand_word(w))
+    return " ".join(out)
+
+
+# --------------------------------------------------------------------------
 # Online lookup
 # --------------------------------------------------------------------------
 
@@ -406,6 +484,9 @@ def lookup_chain(code: str) -> tuple[dict, list[str], bool]:
             if info.get("serving_size"):
                 info["serving_size"] = to_english_measures(
                     str(info["serving_size"]))
+            # Imported brand names share one spacing/capitalization style.
+            if info.get("brand"):
+                info["brand"] = normalize_brand(str(info["brand"]))
             info["lookup_status"] = "found"
             return info, [name], had_error
     return {"lookup_status": "not_found"}, hits, had_error

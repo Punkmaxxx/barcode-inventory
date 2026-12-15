@@ -175,6 +175,16 @@ metric part (`170 g / 6 Oz` → `6 oz`, `5 oz (142 g)` → `5 oz`,
 only applies to imported lookup data — manual edits are kept exactly as you
 type them.
 
+**Brands are normalized on import too** — every lookup's `brand` lands in one
+house style: trimmed/collapsed spacing + consistent Title Case (`KETTLE BRAND`
+→ `Kettle Brand`, `living intentions` → `Living Intentions`, `The GOOD Crisp
+Company` → `The Good Crisp Company`, `BOOM CHICKA POP` → `Boom Chicka Pop`).
+Short acronyms (`USA`, `SA/NV`, `P&G`) and deliberate mixed-case names
+(`LesserEvil`, `PopCorners`) are preserved; small connectors stay lowercase
+(`Party Of` → `Party of`, `Snyder's of Hanover`); curly apostrophes become
+straight and a stray ` s` becomes `'s` (`Mark’s` → `Mark's`, `Barbara s` →
+`Barbara's`). Manual edits through the details window are kept as typed.
+
 ### GS1 Verified lookup (GTIN-14 correction, manual assist)
 
 GS1's public **Verified by GS1** search on gs1.org is not a keyless API:

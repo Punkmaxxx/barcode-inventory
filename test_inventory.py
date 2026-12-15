@@ -731,5 +731,64 @@ class TestGS1AndGpc(unittest.TestCase):
                 db.close()
 
 
+class TestBrandNormalization(unittest.TestCase):
+    """Imported brand names share one spacing/capitalization style."""
+
+    def test_case_normalization(self):
+        nb = inventory_db.normalize_brand
+        cases = {
+            "KETTLE BRAND": "Kettle Brand",
+            "BOULDER CANYON": "Boulder Canyon",
+            "BOOM CHICKA POP": "Boom Chicka Pop",
+            "HIPPEAS": "Hippeas",
+            "EPIC": "Epic",
+            "Late JULY": "Late July",
+            "living intentions": "Living Intentions",
+            "The good crisp company": "The Good Crisp Company",
+            "The GOOD Crisp Company": "The Good Crisp Company",
+            "UNIQUE SNACKS": "Unique Snacks",
+            "NOBRAND": "Nobrand",
+            "QUESt": "Quest",
+            "bare": "Bare",
+            "COCA-COLA SERVICES SA/NV": "Coca-Cola Services SA/NV",
+        }
+        for src_text, expected in cases.items():
+            self.assertEqual(nb(src_text), expected, src_text)
+
+    def test_preserves_stylized_names_and_acronyms(self):
+        nb = inventory_db.normalize_brand
+        for s in ("LesserEvil", "PopCorners", "Mi Niña", "Zacks Mighty",
+                  "iPhone", "McDonald's", "Stacy's", "4505", "USA Snacks",
+                  "P&G", "Ben & Jerry's", "Snyder's of Hanover"):
+            self.assertEqual(nb(s), s, s)
+
+    def test_spacing_and_apostrophes(self):
+        nb = inventory_db.normalize_brand
+        self.assertEqual(nb("  My Dad's Chips  "), "My Dad's Chips")
+        self.assertEqual(nb("Popcorn  Indiana"), "Popcorn Indiana")
+        self.assertEqual(nb("My\u00a0Dad\u2019s Chips"), "My Dad's Chips")
+        self.assertEqual(nb("Barbara s"), "Barbara's")
+        self.assertEqual(nb("Mark\u2019s"), "Mark's")
+        self.assertEqual(nb("ANGIE'S "), "Angie's")
+
+    def test_connectors_lowercased_except_first_word(self):
+        nb = inventory_db.normalize_brand
+        self.assertEqual(nb("Party Of"), "Party of")
+        self.assertEqual(nb("OF The People"), "Of the People")
+        self.assertEqual(nb("The Good Crisp Company"),
+                         "The Good Crisp Company")
+        self.assertEqual(nb(""), "")
+
+    def test_lookup_chain_normalizes_imported_brand(self):
+        saved = inventory_db.PROVIDERS
+        inventory_db.PROVIDERS = [("p1", lambda code: ("found", {
+            "title": "Chips", "brand": "KETTLE  BRAND"}))]
+        try:
+            info, hits, had_error = inventory_db.lookup_chain("012000161155")
+        finally:
+            inventory_db.PROVIDERS = saved
+        self.assertEqual(info["brand"], "Kettle Brand")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

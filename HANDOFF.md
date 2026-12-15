@@ -18,7 +18,21 @@
 ## Current state (handoff snapshot)
 
 - Working tree clean on `main`; README/HANDOFF updated.
-- `python3 -m unittest test_inventory`: **61/61 tests pass**.
+- `python3 -m unittest test_inventory`: **66/66 tests pass**.
+- **Brand normalization** (2026-12-15) — `normalize_brand(value)` in
+  inventory_db.py runs on imported `brand` inside `lookup_chain()` (never on
+  manual edits). Rules: collapse/trim whitespace + NBSP; curly → straight
+  apostrophes; stray ` s` → `'s` ("Barbara s" → "Barbara's"); all-lower /
+  ALL-CAPS words → Capitalized; short acronyms (`USA`, `SA/NV`, `P&G`,
+  consonant-only ≤4 letters) stay upper; deliberate mixed-case
+  (`LesserEvil`, `PopCorners`, `McDonald's`) kept; `QUESt` (caps + 1–2
+  trailing lowercase) treated as caps typo → `Quest`; hyphen/slash compounds
+  titled per part (`COCA-COLA` → `Coca-Cola`); connectors (of, and, the,
+  for, with, in, on, at, to, a, an, by, from) lowercase except first word.
+  Chips DB migrated: 26 brand rows rewritten (backup
+  databases/backups/chips-brand-*.db). Near-duplicate wording variants
+  (Kettle vs Kettle Brand, Mi Nina vs Mi Niña, My Dads Chips vs My Dad's
+  Chips, Barbaras vs Barbara's, ...) left for a user decision.
 - **GS1 assist + GPC category** (2026-12-15) — GS1's public Verified by GS1
   search is NOT automatable (Google reCAPTCHA + Terms; official API only via
   GS1 member orgs — verified 2026-12-15, don't try to scrape it). Helpers
@@ -174,6 +188,16 @@ python3 -m unittest test_inventory -v                # tests
   `updated_at`. The details dialog (`DetailPopover`) collects values from
   its entries/text areas (`vars` / `text_widgets`), validates, and calls
   `on_save(upc, fields) -> (ok, row_or_error)`.
+- Brand normalization: `normalize_brand()` applies to imported `brand` in
+  `lookup_chain()` only (manual edits stay verbatim, like unit conversion).
+  Do NOT blindly `.title()`: preserve short acronyms (USA, SA/NV, P&G,
+  consonant-only ≤4), deliberate mixed-case (LesserEvil, PopCorners,
+  McDonald's), lowercase connectors except first word; handle curly
+  apostrophes, stray " s" → "'s", and caps-typo tokens (QUESt → Quest).
+  Migrate existing rows through `InventoryDB.update_fields(upc, {"brand": ...})`
+  after a backup; verify no other columns changed and no double/edge spaces
+  remain. Wording variants (Kettle vs Kettle Brand, Mi Nina vs Mi Niña) are
+  content decisions — list them for the user instead of guessing merges.
 - GS1 Verified assist: `gs1_verified_url(code)` (zero-pads to GTIN-14) is
   for manual browser lookup only — gs1.org results are behind a Terms cookie
   + Google reCAPTCHA (sitekey in the form, ~30 queries/24 h) and the
