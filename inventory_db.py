@@ -49,8 +49,11 @@ def is_valid_gtin(code: str) -> bool:
 
 
 def normalize_code(raw: str) -> str:
-    """Strip whitespace the scanner may add and, for UPC-A (12 digits)
-    scanned as 13 digits with a leading zero, keep the canonical form."""
+    """Strip surrounding whitespace/newlines the scanner may append.
+
+    The code is otherwise kept exactly as scanned: do not strip a leading
+    zero. A 13-digit code with a leading zero is a valid EAN-13, and
+    zero-stripping would corrupt GTIN-14 / UPC-A padding."""
     return raw.strip()
 
 

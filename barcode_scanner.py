@@ -51,6 +51,15 @@ HELP = """Commands:
   quit / exit             leave
 """
 
+USAGE = {
+    "qty": "qty <code> <number>",
+    "delete": "delete <code>",
+    "refresh": "refresh <code>",
+    "export": "export <file.csv|file.json>",
+    "new": "new <label>",
+    "use": "use <label>",
+}
+
 
 def _warn(code: str) -> str:
     return "" if is_valid_gtin(code) else "  [warning: GTIN check digit failed]"
@@ -108,7 +117,7 @@ def print_rows(rows: list[dict]) -> None:
     for r in rows:
         print(f"{r['upc']:<16} qty={r['quantity_on_hand']:<4} "
               f"{r['lookup_status']:<10} {(r['title'] or '(unknown)')[:48]:<48} "
-              f"{r['brand'][:30]}")
+              f"{(r['brand'] or '')[:30]}")
 
 
 def print_stats(db: InventoryDB, label: str | None = None) -> None:
@@ -242,8 +251,15 @@ def interactive(db: InventoryDB, registry: DatabaseRegistry | None = None,
                 continue
             print(f"  switched to database '{label}' ({db.path})")
             print_stats(db, label)
-        elif len(parts) == 1:
+        elif cmd in USAGE:
+            # A known command invoked with the wrong number of arguments.
+            # Without this, bare words like "delete" fall through to barcode
+            # processing and print a confusing "ignored non-numeric" warning.
+            print(f"  usage: {USAGE[cmd]}")
+        elif len(parts) == 1 and parts[0].isdigit():
             process_code(db, parts[0])
+        elif len(parts) == 1:
+            print(f"  unknown command: {parts[0]!r} - type 'help'")
         else:
             print("  unknown command - type 'help'")
     return db
