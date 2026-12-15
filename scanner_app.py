@@ -615,9 +615,8 @@ class ScannerApp:
                  font=MAC["font"] + (12,), fg=MAC["text"],
                  bg=MAC["card"], anchor="w").pack(fill="x", padx=20, pady=(20, 6))
         entry_box = tk.Entry(dialog, font=MAC["font"] + (13,),
-                             relief="solid", borderwidth=1,
-                             padx=8, pady=4)
-        entry_box.pack(fill="x", padx=20)
+                             relief="solid", borderwidth=1)
+        entry_box.pack(fill="x", padx=20, pady=4)
 
         result = {"label": None}
 

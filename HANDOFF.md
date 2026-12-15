@@ -93,6 +93,11 @@ python3 -m unittest test_inventory -v                # tests
 5. **GUI needs a display**; the CLI is headless-friendly.
 6. The sibling project `/home/zoat/Public/sandbox/barcode-scanner-android`
    is a separate Kotlin/Android app. Do not mix the two repos.
+7. **Plain Tk widget constructor options**: `tk.Entry` does NOT accept
+   `padx`/`pady` (raises `TclError: unknown option "-padx"`, which silently
+   truncates a dialog build if it happens inside a button command). Put
+   padding in the `.pack()`/`.grid()` call instead. `tk.Frame`, `tk.Label`,
+   `tk.Button` do accept `padx`/`pady`; `ttk.*` widgets generally do not.
 
 ## Next steps / ideas
 
