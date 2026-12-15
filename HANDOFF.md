@@ -17,12 +17,19 @@
 
 ## Current state (handoff snapshot)
 
-- Working tree clean on `main`; initial commit plus README/HANDOFF docs.
+- Working tree clean on `main`; README/HANDOFF updated.
 - `python3 -m unittest test_inventory`: **20/20 tests pass**.
 - No third-party dependencies are required; `databases/*.db` is git-ignored
   (runtime data stays local).
-- The owner plans to add features "down the line" — the exact additions are
-  not decided yet. Ask before assuming a direction.
+- **GUI overhaul** (2026-12-14) — macOS-inspired redesign:
+  - `setup_mac_style()` — full ttk style system with iOS colors, custom font
+    stack, button hover effects, alternating table rows
+  - `DetailPopover` class — replaces the old details window with a proper
+    macOS popover: card layout, status badge, two-column grid, monospace
+    nutrition panel, inline re-lookup
+  - Flat macOS-style buttons with hover/leave color transitions
+  - Layout: large bold header, stats badge, export dropdown menu, clearable
+    activity log
 
 ## Architecture
 
@@ -36,7 +43,7 @@ scanner (HID keyboard) ──▶ scanner_app.py (Tk GUI)  ─┐
 | File | Purpose |
 |---|---|
 | `inventory_db.py` | Core layer: `InventoryDB` (SQLite CRUD, scan recording, stats), `DatabaseRegistry` (labeled databases), `lookup_and_report` (UPCitemdb + Open Food Facts merge), GTIN validation (`is_valid_gtin`), `slugify`/`display_label` |
-| `scanner_app.py` | Tkinter GUI: scanner-burst detection (`is_rapid_sequence`), product table, details window (nutrition JSON, optional Pillow thumbnail), database dropdown, export |
+| `scanner_app.py` | Tkinter GUI: macOS-inspired styling (`setup_mac_style`), scanner-burst detection (`is_rapid_sequence`), product table with alternating rows, `DetailPopover` (macOS-style details popup with nutrition JSON and optional Pillow thumbnail), database dropdown, export dropdown menu |
 | `barcode_scanner.py` | CLI: interactive prompt, one-shot/batch codes, `--stats`, `--search`, `--export`, `--databases`, `--label`, `--db` |
 | `test_inventory.py` | Offline unit tests: GTIN validation, burst detection, DB behaviour, labeled databases |
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Barcode Inventory Scanner (GUI).
+"""Barcode Inventory Scanner (GUI) — macOS-inspired redesign.
 
 Built for a standard wireless barcode scanner in HID / keyboard-wedge
 mode: the scanner types the UPC digits very fast and finishes with Enter.
@@ -43,6 +43,98 @@ except Exception:
     Image = ImageTk = None
 
 
+# ── macOS-inspired style constants ───────────────────────────────────
+
+MAC = {
+    "bg": "#F5F5F7",            # window background
+    "card": "#FFFFFF",          # card/panel background
+    "sidebar": "#E8E8ED",       # secondary surface
+    "accent": "#007AFF",        # iOS blue
+    "accent_hover": "#0066D6",
+    "green": "#34C759",
+    "red": "#FF3B30",
+    "orange": "#FF9500",
+    "yellow": "#FFCC00",
+    "text": "#1D1D1F",
+    "secondary": "#86868B",
+    "tertiary": "#C7C7CC",
+    "border": "#D2D2D7",
+    "separator": "#E5E5EA",
+    "font": ("-apple-system", "SF Pro", "Helvetica Neue", "Segoe UI", "sans-serif"),
+    "mono": ("SF Mono", "Menlo", "Consolas", "monospace"),
+}
+
+# ── Style setup ──────────────────────────────────────────────────────
+
+def setup_mac_style(style: ttk.Style) -> None:
+    """Configure ttk styles for a macOS-inspired appearance."""
+    style.theme_use("clam")
+
+    # General
+    style.configure(".", background=MAC["bg"], foreground=MAC["text"],
+                     font=MAC["font"] + (12,))
+    style.configure("TFrame", background=MAC["bg"])
+    style.configure("TLabel", background=MAC["bg"], foreground=MAC["text"],
+                     font=MAC["font"] + (12,))
+    style.configure("Bold.TLabel", font=MAC["font"] + (12, "bold"))
+    style.configure("Small.TLabel", font=MAC["font"] + (10,), foreground=MAC["secondary"])
+    style.configure("Header.TLabel", font=MAC["font"] + (18, "bold"), foreground=MAC["text"],
+                     background=MAC["bg"])
+    style.configure("Subtitle.TLabel", font=MAC["font"] + (11,), foreground=MAC["secondary"],
+                     background=MAC["bg"])
+
+    # Buttons — macOS-style rounded
+    style.configure("TButton", font=MAC["font"] + (12,), padding=(14, 6),
+                     background=MAC["card"], foreground=MAC["text"],
+                     borderwidth=0, focusthickness=0)
+    style.map("TButton",
+              background=[("active", MAC["separator"]), ("pressed", MAC["tertiary"])],
+              relief=[("pressed", "sunken")])
+
+    style.configure("Accent.TButton", font=MAC["font"] + (12,), padding=(14, 6),
+                     background=MAC["accent"], foreground="white",
+                     borderwidth=0, focusthickness=0)
+    style.map("Accent.TButton",
+              background=[("active", MAC["accent_hover"]), ("pressed", "#0056B3")])
+
+    # Entry / Combobox
+    style.configure("TEntry", font=MAC["font"] + (13,), fieldbackground=MAC["card"],
+                     borderwidth=1, relief="solid", padding=(8, 4))
+    style.map("TEntry", fieldbackground=[("focus", "#FFFFFF")])
+
+    style.configure("TCombobox", font=MAC["font"] + (12,), fieldbackground=MAC["card"],
+                     borderwidth=1, relief="solid", padding=(6, 3),
+                     arrowcolor=MAC["secondary"])
+    style.map("TCombobox",
+              fieldbackground=[("focus", "#FFFFFF")])
+
+    # Treeview — table with alternating rows
+    style.configure("Treeview", font=MAC["font"] + (12,), rowheight=30,
+                     background=MAC["card"], fieldbackground=MAC["card"],
+                     foreground=MAC["text"], borderwidth=0)
+    style.configure("Treeview.Heading", font=MAC["font"] + (12, "bold"),
+                     background=MAC["sidebar"], foreground=MAC["text"],
+                     borderwidth=0, relief="flat", padding=(8, 6))
+    style.map("Treeview",
+              background=[("selected", MAC["accent"])],
+              foreground=[("selected", "white")])
+    style.map("Treeview.Heading",
+              background=[("active", MAC["separator"])])
+
+    # Scrollbar
+    style.configure("TScrollbar", background=MAC["separator"],
+                     troughcolor=MAC["bg"], borderwidth=0, arrowcolor=MAC["secondary"])
+    style.map("TScrollbar", background=[("active", MAC["tertiary"])])
+
+    # Labelframe
+    style.configure("TLabelframe", background=MAC["bg"], borderwidth=0)
+    style.configure("TLabelframe.Label", font=MAC["font"] + (12, "bold"),
+                     background=MAC["bg"], foreground=MAC["text"])
+
+    # Separator
+    style.configure("TSeparator", background=MAC["separator"])
+
+
 def is_rapid_sequence(times, max_gap: float = 0.08) -> bool:
     """True when every keystroke followed the previous within max_gap
     seconds. Scanners type in ~1-20 ms bursts; humans are much slower."""
@@ -50,6 +142,185 @@ def is_rapid_sequence(times, max_gap: float = 0.08) -> bool:
         return False
     return all(b - a <= max_gap for a, b in zip(times, times[1:]))
 
+
+# ── Product detail popover ───────────────────────────────────────────
+
+class DetailPopover(tk.Toplevel):
+    """A macOS-style popover for product details."""
+
+    def __init__(self, parent, row: dict, on_refresh=None):
+        super().__init__(parent)
+        self.row = row
+        self.on_refresh = on_refresh
+        self.title(f"{row['upc']} — Product Details")
+        self.configure(bg=MAC["card"])
+        self.resizable(True, True)
+        self.minsize(520, 400)
+
+        # Main card container
+        outer = tk.Frame(self, bg=MAC["card"], padx=20, pady=20)
+        outer.pack(fill="both", expand=True)
+
+        # Product title
+        title_text = row["title"] or "(unknown product)"
+        tk.Label(outer, text=title_text, font=MAC["font"] + (16, "bold"),
+                 fg=MAC["text"], bg=MAC["card"], anchor="w").pack(fill="x")
+
+        # UPC & lookup status badge
+        meta = tk.Frame(outer, bg=MAC["card"])
+        meta.pack(fill="x", pady=(4, 12))
+        tk.Label(meta, text=row["upc"], font=MAC["mono"] + (12,),
+                 fg=MAC["secondary"], bg=MAC["card"]).pack(side="left")
+        status = row.get("lookup_status", "")
+        if status == "found":
+            badge_fg = MAC["green"]
+            badge_text = "✓ Identified online"
+        else:
+            badge_fg = MAC["orange"]
+            badge_text = "? Not found online"
+        tk.Label(meta, text=badge_text, font=MAC["font"] + (10,),
+                 fg=badge_fg, bg=MAC["card"]).pack(side="left", padx=(12, 0))
+
+        ttk.Separator(outer, orient="horizontal").pack(fill="x", pady=(0, 12))
+
+        # Two-column grid
+        grid = tk.Frame(outer, bg=MAC["card"])
+        grid.pack(fill="both", expand=True)
+        grid.columnconfigure(1, weight=1)
+
+        def fmt_price(key):
+            val = row.get(key)
+            if val is None or val == "":
+                return "—"
+            cur = row.get("currency") or ""
+            try:
+                return f"{cur} {float(val):,.2f}".strip()
+            except (TypeError, ValueError):
+                return str(val)
+
+        fields = [
+            ("Brand", row.get("brand") or "—"),
+            ("Manufacturer", row.get("manufacturer") or "—"),
+            ("Category", row.get("category") or "—"),
+            ("Size", row.get("size") or "—"),
+            ("Model", row.get("model") or "—"),
+            ("Color", row.get("color") or "—"),
+            ("Lowest price", fmt_price("lowest_price")),
+            ("Highest price", fmt_price("highest_price")),
+            ("Serving size", row.get("serving_size") or "—"),
+            ("Quantity on hand", str(row.get("quantity_on_hand", 0))),
+            ("Last scanned", row.get("last_scanned_at") or "—"),
+            ("First added", row.get("created_at") or "—"),
+        ]
+
+        for i, (label, value) in enumerate(fields):
+            tk.Label(grid, text=label, font=MAC["font"] + (11, "bold"),
+                     fg=MAC["secondary"], bg=MAC["card"], anchor="e",
+                     width=16).grid(row=i, column=0, sticky="ne", padx=(0, 10), pady=2)
+            tk.Label(grid, text=value, font=MAC["font"] + (11,),
+                     fg=MAC["text"], bg=MAC["card"], anchor="w",
+                     wraplength=400, justify="left").grid(row=i, column=1, sticky="w", pady=2)
+
+        # Nutrition
+        r = len(fields)
+        if row.get("nutriments"):
+            tk.Label(grid, text="Nutrition", font=MAC["font"] + (11, "bold"),
+                     fg=MAC["secondary"], bg=MAC["card"], anchor="e",
+                     width=16).grid(row=r, column=0, sticky="ne", padx=(0, 10), pady=(8, 0))
+            try:
+                pretty = json.dumps(json.loads(row["nutriments"]), indent=2)[:1500]
+            except Exception:
+                pretty = row["nutriments"][:1500]
+            nutr_text = tk.Text(grid, height=6, wrap="word",
+                                font=MAC["mono"] + (10,),
+                                bg=MAC["sidebar"], fg=MAC["text"],
+                                relief="flat", borderwidth=0,
+                                padx=8, pady=6)
+            nutr_text.insert("1.0", pretty)
+            nutr_text.configure(state="disabled")
+            nutr_text.grid(row=r, column=1, sticky="ew", pady=(8, 0), padx=(0, 20))
+
+        # Allergens / Ingredients expandable
+        r2 = r + 1
+        for field_name, field_key in [("Allergens", "allergens"), ("Ingredients", "ingredients")]:
+            val = row.get(field_key)
+            if val and val not in ("", "—"):
+                tk.Label(grid, text=field_name, font=MAC["font"] + (11, "bold"),
+                         fg=MAC["secondary"], bg=MAC["card"], anchor="e",
+                         width=16).grid(row=r2, column=0, sticky="ne", padx=(0, 10), pady=(8, 0))
+                tk.Label(grid, text=val[:300], font=MAC["font"] + (10,),
+                         fg=MAC["text"], bg=MAC["card"], anchor="w",
+                         wraplength=400, justify="left").grid(
+                    row=r2, column=1, sticky="w", pady=(8, 0))
+                r2 += 1
+
+        # Buttons row
+        btn_row = tk.Frame(outer, bg=MAC["card"])
+        btn_row.pack(fill="x", pady=(16, 0))
+
+        if row.get("image_url"):
+            btn = self._mac_button(btn_row, "Open product image",
+                                   lambda: webbrowser.open(row["image_url"]))
+            btn.pack(side="left", padx=(0, 8))
+
+        if self.on_refresh:
+            btn = self._mac_button(btn_row, "Re-lookup",
+                                   lambda: self._do_refresh())
+            btn.pack(side="left", padx=(0, 8))
+
+        self._mac_button(btn_row, "Close", self.destroy).pack(side="left")
+
+        # Optional thumbnail
+        img_label = tk.Label(outer, bg=MAC["card"])
+        img_label.pack(pady=(12, 0))
+
+        if row.get("image_url") and Image is not None:
+            url = row["image_url"]
+            def _show(data):
+                if not self.winfo_exists():
+                    return
+                try:
+                    img = Image.open(io.BytesIO(data))
+                    img.thumbnail((200, 200))
+                    photo = ImageTk.PhotoImage(img)
+                    self._photo = photo
+                    img_label.configure(image=photo, text="")
+                except Exception:
+                    pass
+            def _fetch():
+                try:
+                    req = urllib.request.Request(
+                        url, headers={"User-Agent": "BarcodeInventoryApp/1.0"})
+                    data = urllib.request.urlopen(req, timeout=10).read()
+                    self.after(0, lambda: _show(data))
+                except Exception:
+                    pass
+            threading.Thread(target=_fetch, daemon=True).start()
+
+        self.lift()
+        self.focus_set()
+
+    def _do_refresh(self):
+        if self.on_refresh:
+            self.on_refresh(self.row["upc"])
+            self.destroy()
+
+    @staticmethod
+    def _mac_button(parent, text, command):
+        """Create a macOS-style button."""
+        btn = tk.Button(parent, text=text, command=command,
+                        font=MAC["font"] + (11,),
+                        bg=MAC["card"], fg=MAC["accent"],
+                        activebackground=MAC["separator"],
+                        activeforeground=MAC["accent"],
+                        relief="flat", borderwidth=0,
+                        padx=12, pady=4, cursor="hand2")
+        btn.bind("<Enter>", lambda e: btn.configure(bg=MAC["separator"]))
+        btn.bind("<Leave>", lambda e: btn.configure(bg=MAC["card"]))
+        return btn
+
+
+# ── Main app ─────────────────────────────────────────────────────────
 
 class ScannerApp:
     def __init__(self, root: tk.Tk, db_path=None, registry=None,
@@ -85,88 +356,141 @@ class ScannerApp:
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
         root = self.root
-        root.title("Barcode Inventory Scanner")
-        root.geometry("980x700")
-        root.minsize(760, 520)
+        root.title("Barcode Inventory")
+        root.geometry("1060x740")
+        root.minsize(800, 560)
+        root.configure(bg=MAC["bg"])
 
-        main = ttk.Frame(root, padding=12)
-        main.pack(fill="both", expand=True)
+        # ── Header ──
+        header = tk.Frame(root, bg=MAC["bg"])
+        header.pack(fill="x", padx=24, pady=(20, 0))
 
-        title_row = ttk.Frame(main)
-        title_row.pack(fill="x")
-        ttk.Label(title_row, text="Barcode Inventory",
-                  font=("TkDefaultFont", 16, "bold")).pack(side="left")
-        ttk.Label(title_row, text="Database:").pack(side="left", padx=(18, 4))
-        self.db_var = tk.StringVar(value=self.label)
-        self.db_combo = ttk.Combobox(title_row, textvariable=self.db_var,
-                                     state="readonly", width=24)
-        self.db_combo.pack(side="left")
-        self.db_combo.bind("<<ComboboxSelected>>", self._on_db_select)
-        ttk.Button(title_row, text="New database...",
-                   command=self._new_database_ui).pack(side="left", padx=(6, 0))
+        tk.Label(header, text="Barcode Inventory", font=MAC["font"] + (22, "bold"),
+                 fg=MAC["text"], bg=MAC["bg"]).pack(side="left")
+        tk.Label(header, text=f"{self.label}", font=MAC["font"] + (13,),
+                 fg=MAC["secondary"], bg=MAC["bg"]).pack(side="left", padx=(14, 0))
+
+        # Stats badge
         self.stats_var = tk.StringVar(value="0 products")
-        ttk.Label(main, textvariable=self.stats_var).pack(anchor="w", pady=(2, 10))
+        stats_badge = tk.Label(header, textvariable=self.stats_var,
+                               font=MAC["font"] + (11,), fg=MAC["secondary"],
+                               bg=MAC["sidebar"], padx=10, pady=2)
+        stats_badge.pack(side="right")
 
-        # Scan entry row -------------------------------------------------
-        scan_row = ttk.Frame(main)
-        scan_row.pack(fill="x", pady=(0, 4))
-        ttk.Label(scan_row, text="Scan or enter UPC/EAN:").pack(side="left")
-        self.scan_entry = ttk.Entry(scan_row, width=30,
-                                    font=("TkDefaultFont", 12))
+        # ── Toolbar ──
+        toolbar = tk.Frame(root, bg=MAC["bg"])
+        toolbar.pack(fill="x", padx=24, pady=(14, 0))
+
+        # Database selector
+        tk.Label(toolbar, text="Database:", font=MAC["font"] + (11,),
+                 fg=MAC["secondary"], bg=MAC["bg"]).pack(side="left")
+        self.db_var = tk.StringVar(value=self.label)
+        self.db_combo = ttk.Combobox(toolbar, textvariable=self.db_var,
+                                     state="readonly", width=22)
+        self.db_combo.pack(side="left", padx=(6, 4))
+        self.db_combo.bind("<<ComboboxSelected>>", self._on_db_select)
+
+        new_db_btn = tk.Button(toolbar, text="+ New database",
+                               command=self._new_database_ui,
+                               font=MAC["font"] + (11,),
+                               bg=MAC["card"], fg=MAC["accent"],
+                               relief="flat", borderwidth=0,
+                               padx=8, pady=2, cursor="hand2")
+        new_db_btn.pack(side="left", padx=(4, 18))
+        new_db_btn.bind("<Enter>", lambda e: new_db_btn.configure(bg=MAC["separator"]))
+        new_db_btn.bind("<Leave>", lambda e: new_db_btn.configure(bg=MAC["card"]))
+
+        # Action buttons
+        actions = [
+            ("↻ Re-lookup", self._refresh_selected),
+            ("+1 Qty", lambda: self._adjust_qty(1)),
+            ("−1 Qty", lambda: self._adjust_qty(-1)),
+            ("⌫ Delete", self._delete_selected),
+        ]
+        for text, cmd in actions:
+            btn = tk.Button(toolbar, text=text, command=cmd,
+                            font=MAC["font"] + (11,),
+                            bg=MAC["card"], fg=MAC["text"],
+                            relief="flat", borderwidth=0,
+                            padx=10, pady=2, cursor="hand2")
+            btn.pack(side="left", padx=(0, 4))
+            btn.bind("<Enter>", lambda e, b=btn: b.configure(bg=MAC["separator"]))
+            btn.bind("<Leave>", lambda e, b=btn: b.configure(bg=MAC["card"]))
+
+        # Export
+        export_btn = tk.Button(toolbar, text="Export",
+                               command=self._show_export_menu,
+                               font=MAC["font"] + (11,),
+                               bg=MAC["card"], fg=MAC["accent"],
+                               relief="flat", borderwidth=0,
+                               padx=10, pady=2, cursor="hand2")
+        export_btn.pack(side="right")
+        export_btn.bind("<Enter>", lambda e: export_btn.configure(bg=MAC["separator"]))
+        export_btn.bind("<Leave>", lambda e: export_btn.configure(bg=MAC["card"]))
+
+        # ── Separator ──
+        ttk.Separator(root, orient="horizontal").pack(fill="x", padx=24, pady=(10, 0))
+
+        # ── Scan entry ──
+        scan_row = tk.Frame(root, bg=MAC["bg"])
+        scan_row.pack(fill="x", padx=24, pady=(10, 0))
+
+        tk.Label(scan_row, text="Scan or enter UPC/EAN:",
+                 font=MAC["font"] + (12,), fg=MAC["text"],
+                 bg=MAC["bg"]).pack(side="left")
+        self.scan_entry = ttk.Entry(scan_row, width=28,
+                                    font=MAC["font"] + (14,))
         self.scan_entry.pack(side="left", padx=8)
         self.scan_entry.bind("<Return>", self._manual_add)
-        ttk.Button(scan_row, text="Add",
-                   command=self._manual_add).pack(side="left")
-        ttk.Label(main,
-                  text="Point the wireless scanner and pull the trigger "
-                       "(it must send Enter after each code), or type/paste "
-                       "a code above and press Enter. Scanner bursts are "
-                       "picked up anywhere in the window (except while "
-                       "typing in Search).",
-                  wraplength=900, justify="left").pack(anchor="w", pady=(0, 10))
 
-        # Action buttons row --------------------------------------------
-        btn_row = ttk.Frame(main)
-        btn_row.pack(fill="x", pady=(0, 8))
-        ttk.Button(btn_row, text="Re-lookup selected",
-                   command=self._refresh_selected).pack(side="left", padx=(0, 6))
-        ttk.Button(btn_row, text="Quantity +1",
-                   command=lambda: self._adjust_qty(1)).pack(side="left", padx=(0, 6))
-        ttk.Button(btn_row, text="Quantity -1",
-                   command=lambda: self._adjust_qty(-1)).pack(side="left", padx=(0, 6))
-        ttk.Button(btn_row, text="Delete selected",
-                   command=self._delete_selected).pack(side="left", padx=(0, 6))
-        ttk.Button(btn_row, text="Export CSV",
-                   command=lambda: self._export("csv")).pack(side="left", padx=(0, 6))
-        ttk.Button(btn_row, text="Export JSON",
-                   command=lambda: self._export("json")).pack(side="left")
+        add_btn = tk.Button(scan_row, text="Add", command=self._manual_add,
+                            font=MAC["font"] + (12,),
+                            bg=MAC["accent"], fg="white",
+                            relief="flat", borderwidth=0,
+                            padx=14, pady=4, cursor="hand2")
+        add_btn.pack(side="left")
+        add_btn.bind("<Enter>", lambda e: add_btn.configure(bg=MAC["accent_hover"]))
+        add_btn.bind("<Leave>", lambda e: add_btn.configure(bg=MAC["accent"]))
 
-        # Search row ------------------------------------------------------
-        search_row = ttk.Frame(main)
-        search_row.pack(fill="x", pady=(0, 6))
-        ttk.Label(search_row, text="Search:").pack(side="left")
+        hint = tk.Label(scan_row,
+                        text="(Scanner bursts detected anywhere in the window)",
+                        font=MAC["font"] + (10,), fg=MAC["tertiary"],
+                        bg=MAC["bg"])
+        hint.pack(side="left", padx=(12, 0))
+
+        # ── Search row ──
+        search_row = tk.Frame(root, bg=MAC["bg"])
+        search_row.pack(fill="x", padx=24, pady=(8, 0))
+
+        tk.Label(search_row, text="Search:",
+                 font=MAC["font"] + (11,), fg=MAC["secondary"],
+                 bg=MAC["bg"]).pack(side="left")
         self.search_var = tk.StringVar()
         self.search_entry = ttk.Entry(search_row, textvariable=self.search_var,
-                                       width=46)
-        self.search_entry.pack(side="left", padx=8)
+                                      width=40, font=MAC["font"] + (12,))
+        self.search_entry.pack(side="left", padx=6)
         self.search_var.trace_add("write", lambda *a: self.refresh_list())
-        ttk.Label(search_row,
-                  text="(matches UPC, product, brand, category)").pack(side="left")
+        tk.Label(search_row,
+                 text="(UPC, product, brand, category)",
+                 font=MAC["font"] + (10,), fg=MAC["tertiary"],
+                 bg=MAC["bg"]).pack(side="left", padx=(6, 0))
 
-        # Product table ---------------------------------------------------
-        table_frame = ttk.Frame(main)
-        table_frame.pack(fill="both", expand=True)
+        # ── Product table ──
+        table_frame = tk.Frame(root, bg=MAC["bg"])
+        table_frame.pack(fill="both", expand=True, padx=24, pady=(10, 0))
+
         cols = ("upc", "title", "brand", "category", "size", "qty", "status")
         headings = ("UPC/EAN", "Product", "Brand", "Category", "Size", "Qty",
                     "Lookup")
-        widths = (150, 300, 150, 190, 90, 50, 80)
+        widths = (150, 320, 170, 200, 100, 55, 90)
         self.tree = ttk.Treeview(table_frame, columns=cols,
-                                 show="headings", height=12)
+                                 show="headings", height=14, style="Treeview")
         for col, head, w in zip(cols, headings, widths):
             self.tree.heading(col, text=head)
             self.tree.column(col, width=w, anchor="w")
-        self.tree.column("qty", anchor="center", width=50)
-        self.tree.column("status", anchor="center", width=80)
+        self.tree.column("qty", anchor="center", width=55)
+        self.tree.column("status", anchor="center", width=90)
+
         scroll = ttk.Scrollbar(table_frame, orient="vertical",
                                command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
@@ -174,10 +498,35 @@ class ScannerApp:
         scroll.pack(side="right", fill="y")
         self.tree.bind("<Double-1>", lambda e: self.show_selected_details())
 
-        # Scan log --------------------------------------------------------
-        ttk.Label(main, text="Scan log").pack(anchor="w", pady=(10, 2))
-        self.log_text = tk.Text(main, height=9, wrap="word", state="disabled")
-        self.log_text.pack(fill="both", expand=True)
+        # Alternating row colors via tag
+        self.tree.tag_configure("even", background=MAC["card"])
+        self.tree.tag_configure("odd", background="#FAFAFA")
+
+        # ── Scan log ──
+        log_container = tk.Frame(root, bg=MAC["bg"])
+        log_container.pack(fill="x", padx=24, pady=(10, 16))
+
+        log_header = tk.Frame(log_container, bg=MAC["bg"])
+        log_header.pack(fill="x")
+        tk.Label(log_header, text="Activity Log",
+                 font=MAC["font"] + (11, "bold"),
+                 fg=MAC["text"], bg=MAC["bg"]).pack(side="left")
+        clear_btn = tk.Button(log_header, text="Clear",
+                              command=self._clear_log,
+                              font=MAC["font"] + (10,),
+                              bg=MAC["card"], fg=MAC["secondary"],
+                              relief="flat", borderwidth=0,
+                              padx=6, pady=0, cursor="hand2")
+        clear_btn.pack(side="right")
+        clear_btn.bind("<Enter>", lambda e: clear_btn.configure(bg=MAC["separator"]))
+        clear_btn.bind("<Leave>", lambda e: clear_btn.configure(bg=MAC["card"]))
+
+        self.log_text = tk.Text(log_container, height=7, wrap="word",
+                                font=MAC["font"] + (11,),
+                                bg=MAC["card"], fg=MAC["text"],
+                                relief="flat", borderwidth=0,
+                                padx=12, pady=8)
+        self.log_text.pack(fill="both", expand=True, pady=(4, 0))
 
     # ------------------------------------------------------------------
     # Logging / stats / list
@@ -189,22 +538,28 @@ class ScannerApp:
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
+    def _clear_log(self) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+
     def update_stats(self) -> None:
         s = self.db.stats()
         self.stats_var.set(
-            f"Database '{self.label}'  |  {s['products']} products  |  "
-            f"{s['identified']} identified online  |  {s['units']} units on hand")
+            f"{s['products']} products  ·  {s['identified']} identified  ·  "
+            f"{s['units']} units on hand")
 
     def refresh_list(self, prefer_code: str | None = None) -> None:
         query = self.search_var.get() if hasattr(self, "search_var") else ""
         rows = self.db.search(query, limit=1000)
         for iid in self.tree.get_children():
             self.tree.delete(iid)
-        for r in rows:
-            self.tree.insert("", "end", iid=r["upc"], values=(
+        for idx, r in enumerate(rows):
+            tag = "even" if idx % 2 == 0 else "odd"
+            self.tree.insert("", "end", iid=r["upc"], tags=(tag,), values=(
                 r["upc"], r["title"] or "(unknown)", r["brand"],
                 r["category"], r["size"], r["quantity_on_hand"],
-                "found" if r["lookup_status"] == "found" else "not found"))
+                "✓ found" if r["lookup_status"] == "found" else "? unknown"))
         if prefer_code and self.tree.exists(prefer_code):
             self.tree.selection_set(prefer_code)
             self.tree.focus(prefer_code)
@@ -240,7 +595,7 @@ class ScannerApp:
         self.db_path = self.db.path
         self.db_var.set(self.label)
         self._refresh_db_choices()
-        self.root.title(f"Barcode Inventory - {self.label}")
+        self.root.title(f"Barcode Inventory — {self.label}")
         self.search_var.set("")
         self.refresh_list()
         self._log(f"Switched from '{old_label}' to '{self.label}': {self.db_path}")
@@ -250,17 +605,20 @@ class ScannerApp:
         self._switch_db(self.db_var.get())
 
     def _new_database_ui(self) -> None:
-        from tkinter import simpledialog  # local: only needed here
         dialog = tk.Toplevel(self.root)
-        dialog.title("New labeled database")
-        dialog.geometry("380x150")
+        dialog.title("New database")
+        dialog.configure(bg=MAC["card"])
+        dialog.geometry("400x180")
         dialog.resizable(False, False)
-        tk.Label(dialog, text="Label for the new database (e.g. an aisle):",
-                 anchor="w").pack(fill="x", padx=12, pady=(12, 4))
-        entry_box = tk.Entry(dialog)
-        entry_box.pack(fill="x", padx=12)
-        buttons = tk.Frame(dialog)
-        buttons.pack(fill="x", padx=12, pady=10)
+
+        tk.Label(dialog, text="New database label (e.g. an aisle):",
+                 font=MAC["font"] + (12,), fg=MAC["text"],
+                 bg=MAC["card"], anchor="w").pack(fill="x", padx=20, pady=(20, 6))
+        entry_box = tk.Entry(dialog, font=MAC["font"] + (13,),
+                             relief="solid", borderwidth=1,
+                             padx=8, pady=4)
+        entry_box.pack(fill="x", padx=20)
+
         result = {"label": None}
 
         def create():
@@ -272,10 +630,27 @@ class ScannerApp:
             result["label"] = text
             dialog.destroy()
 
-        tk.Button(buttons, text="Create & switch",
-                  command=create).pack(side="right")
-        tk.Button(buttons, text="Cancel",
-                  command=dialog.destroy).pack(side="right", padx=(0, 6))
+        btn_row = tk.Frame(dialog, bg=MAC["card"])
+        btn_row.pack(fill="x", padx=20, pady=(14, 0))
+        create_btn = tk.Button(btn_row, text="Create & switch",
+                               command=create,
+                               font=MAC["font"] + (11,),
+                               bg=MAC["accent"], fg="white",
+                               relief="flat", borderwidth=0,
+                               padx=12, pady=4, cursor="hand2")
+        create_btn.pack(side="right")
+        create_btn.bind("<Enter>", lambda e: create_btn.configure(bg=MAC["accent_hover"]))
+        create_btn.bind("<Leave>", lambda e: create_btn.configure(bg=MAC["accent"]))
+        cancel_btn = tk.Button(btn_row, text="Cancel",
+                               command=dialog.destroy,
+                               font=MAC["font"] + (11,),
+                               bg=MAC["card"], fg=MAC["secondary"],
+                               relief="flat", borderwidth=0,
+                               padx=12, pady=4, cursor="hand2")
+        cancel_btn.pack(side="right", padx=(0, 6))
+        cancel_btn.bind("<Enter>", lambda e: cancel_btn.configure(bg=MAC["separator"]))
+        cancel_btn.bind("<Leave>", lambda e: cancel_btn.configure(bg=MAC["card"]))
+
         entry_box.bind("<Return>", lambda e: create())
         entry_box.focus_set()
         dialog.wait_window()
@@ -347,14 +722,14 @@ class ScannerApp:
             self._log(f"Ignored non-numeric input: {code!r}")
             return
         if not is_valid_gtin(code):
-            self._log(f"{code}: warning - GTIN check digit failed "
+            self._log(f"{code}: warning — GTIN check digit failed "
                       f"(possible mis-scan); recording anyway")
 
         existing = self.db.get(code)
         if existing and existing["lookup_status"] == "found":
             rec = self.db.record_scan(code, None, [], 1)
             self._log(f"{code}  {rec['title'] or '(no title)'}  "
-                      f"[+1 -> qty {rec['quantity_on_hand']}] already in database")
+                      f"[+1 → qty {rec['quantity_on_hand']}] already in database")
             self.refresh_list(prefer_code=code)
             return
 
@@ -397,10 +772,10 @@ class ScannerApp:
                         bits.append(f"size: {rec['size']}")
                     if rec["category"]:
                         bits.append(f"category: {rec['category']}")
-                    self._log(f"{code}  " + " | ".join(bits) +
+                    self._log(f"{code}  " + " · ".join(bits) +
                               f"  [qty {rec['quantity_on_hand']}]")
                 else:
-                    self._log(f"{code}: no online match found - saved as unknown "
+                    self._log(f"{code}: no online match — saved as unknown "
                               f"[qty {rec['quantity_on_hand']}] (re-scan later to retry)")
                 if err:
                     self._log(f"  lookup note: {err}")
@@ -448,6 +823,21 @@ class ScannerApp:
             target=self._lookup_worker,
             args=(code, self._generation), daemon=True).start()
 
+    def _show_export_menu(self) -> None:
+        """Show an export format picker."""
+        menu = tk.Menu(self.root, tearoff=0, bg=MAC["card"], fg=MAC["text"],
+                       font=MAC["font"] + (11,),
+                       activebackground=MAC["accent"], activeforeground="white")
+        menu.add_command(label="Export as CSV…",
+                         command=lambda: self._export("csv"))
+        menu.add_command(label="Export as JSON…",
+                         command=lambda: self._export("json"))
+        # Find the Export button and show menu below it
+        try:
+            menu.tk_popup(self.root.winfo_pointerx(), self.root.winfo_pointery())
+        finally:
+            menu.grab_release()
+
     def _export(self, kind: str) -> None:
         rows = self.db.all_products()
         if not rows:
@@ -485,106 +875,16 @@ class ScannerApp:
         row = self.db.get(code)
         if not row:
             return
-        win = tk.Toplevel(self.root)
-        win.title(f"{code} - product details")
-        win.geometry("680x620")
-        win.resizable(True, True)
+        DetailPopover(self.root, row, on_refresh=self._refresh_code_async)
 
-        def fmt_price(key):
-            val = row.get(key)
-            if val is None or val == "":
-                return "-"
-            cur = row.get("currency") or ""
-            try:
-                return f"{cur} {float(val):,.2f}".strip()
-            except (TypeError, ValueError):
-                return str(val)
-
-        fields = [
-            ("UPC/EAN", row["upc"]),
-            ("Product", row["title"] or "(unknown)"),
-            ("Brand", row["brand"] or "-"),
-            ("Manufacturer", row["manufacturer"] or "-"),
-            ("Category", row["category"] or "-"),
-            ("Size / quantity", row["size"] or "-"),
-            ("Model", row["model"] or "-"),
-            ("Color", row["color"] or "-"),
-            ("Lowest price seen", fmt_price("lowest_price")),
-            ("Highest price seen", fmt_price("highest_price")),
-            ("Serving size", row["serving_size"] or "-"),
-            ("Allergens", row["allergens"] or "-"),
-            ("Ingredients", row["ingredients"] or "-"),
-            ("Description", row["description"] or "-"),
-            ("Image URL", row["image_url"] or "-"),
-            ("Lookup status", row["lookup_status"]),
-            ("Lookup sources", row["lookup_sources"] or "-"),
-            ("Quantity on hand", str(row["quantity_on_hand"])),
-            ("Last scanned", row["last_scanned_at"]),
-            ("First added", row["created_at"]),
-            ("Last updated", row["updated_at"]),
-        ]
-        body = ttk.Frame(win, padding=12)
-        body.pack(fill="both", expand=True)
-        for i, (label, value) in enumerate(fields):
-            ttk.Label(body, text=label, font=("TkDefaultFont", 10, "bold"),
-                      width=20, anchor="e").grid(row=i, column=0, sticky="ne", padx=(0, 8), pady=1)
-            ttk.Label(body, text=value, wraplength=470, justify="left").grid(
-                row=i, column=1, sticky="w", pady=1)
-        body.columnconfigure(1, weight=1)
-
-        img_label = ttk.Label(body, text="")
-        img_label.grid(row=len(fields), column=1, sticky="w", pady=(8, 0))
-
-        if row["nutriments"]:
-            r = len(fields) + 1
-            ttk.Label(body, text="Nutrition (JSON)",
-                      font=("TkDefaultFont", 10, "bold"), width=20,
-                      anchor="e").grid(row=r, column=0, sticky="ne", padx=(0, 8), pady=(8, 0))
-            try:
-                pretty = json.dumps(json.loads(row["nutriments"]), indent=2)[:1500]
-            except Exception:
-                pretty = row["nutriments"][:1500]
-            nutr = tk.Text(body, height=7, wrap="word")
-            nutr.insert("1.0", pretty)
-            nutr.configure(state="disabled")
-            nutr.grid(row=r, column=1, sticky="ew", pady=(8, 0))
-
-        btns = ttk.Frame(body)
-        btns.grid(row=len(fields) + 2, column=1, sticky="w", pady=(10, 0))
-        if row["image_url"]:
-            ttk.Button(btns, text="Open product image",
-                       command=lambda: webbrowser.open(row["image_url"])).pack(side="left", padx=(0, 8))
-        ttk.Button(btns, text="Close", command=win.destroy).pack(side="left")
-
-        # Optional thumbnail (needs pillow); fetched in a thread.
-        if row["image_url"] and Image is not None:
-            url = row["image_url"]
-
-            def _show(data):
-                if not win.winfo_exists():
-                    return
-                try:
-                    img = Image.open(io.BytesIO(data))
-                    img.thumbnail((220, 220))
-                    photo = ImageTk.PhotoImage(img)
-                    win._photo = photo  # keep a reference alive
-                    img_label.configure(image=photo, text="")
-                except Exception:
-                    pass
-
-            def _fetch():
-                try:
-                    req = urllib.request.Request(
-                        url, headers={"User-Agent": "BarcodeInventoryApp/1.0"})
-                    data = urllib.request.urlopen(req, timeout=10).read()
-                    self.root.after(0, lambda: _show(data))
-                except Exception:
-                    pass
-
-            threading.Thread(target=_fetch, daemon=True).start()
-
-        win.lift()
-        win.focus_set()
+    def _refresh_code_async(self, code: str) -> None:
+        if code in self._inflight:
+            return
+        self._inflight[code] = 0
+        self._log(f"{code}: refreshing product information...")
+        threading.Thread(
+            target=self._lookup_worker,
+            args=(code, self._generation), daemon=True).start()
 
 
 def main() -> None:
@@ -600,13 +900,16 @@ def main() -> None:
     if args.db and args.label:
         parser.error("--db and --label cannot be used together")
     root = tk.Tk()
+    style = ttk.Style()
+    setup_mac_style(style)
+
     if args.db:
         app = ScannerApp(root, db_path=args.db)
     elif args.label:
         app = ScannerApp(root, label=args.label)
     else:
         app = ScannerApp(root)
-    root.title(f"Barcode Inventory - {app.label}")
+    root.title(f"Barcode Inventory — {app.label}")
 
     def on_close():
         try:

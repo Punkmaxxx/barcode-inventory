@@ -5,7 +5,7 @@ UPC/EAN codes, look up full product information online, and keep a per-aisle
 SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
 (`scanner_app.py`) and a **terminal CLI** (`barcode_scanner.py`).
 
-![Python](https://img.shields.io/badge/Python-3.10%2B-blue) ![GUI](https://img.shields.io/badge/GUI-Tkinter-green) ![DB](https://img.shields.io/badge/Storage-SQLite-lightgrey)
+![Python](https://img.shields.io/badge/Python-3.10%2B-blue) ![GUI](https://img.shields.io/badge/GUI-Tkinter-macOS) ![DB](https://img.shields.io/badge/Storage-SQLite-lightgrey)
 
 ## Features
 
@@ -30,11 +30,11 @@ Almost all wireless/USB barcode readers work in **HID (keyboard wedge)
 mode**: pulling the trigger types the barcode digits exactly like a
 keyboard, then sends **Enter**. No driver or special API is needed.
 
-- **GUI** (`scanner_app.py`): scanner bursts are detected by keystroke
-  timing (digits arriving milliseconds apart, ending with Enter) anywhere in
-  the window except the Search box. You can also type/paste a code into the
-  entry box and press Enter. New products are looked up in a background
-  thread while you keep scanning.
+- **GUI** (`scanner_app.py`): macOS-inspired design with custom styling,
+  scanner bursts detected by keystroke timing (digits arriving milliseconds
+  apart, ending with Enter) anywhere in the window except the Search box.
+  You can also type/paste a code into the entry box and press Enter. New
+  products are looked up in a background thread while you keep scanning.
 - **CLI** (`barcode_scanner.py`): keep the `UPC>` prompt focused and scan;
   each barcode arrives as one input line. Also supports one-shot and batch
   modes.
@@ -72,11 +72,13 @@ python3 scanner_app.py --label "Canned Goods"   # one labeled database (aisle)
 python3 scanner_app.py --db /path/to/my.db      # explicit file outside databases/
 ```
 
-GUI highlights: **Database:** dropdown + **New database…** for switching
-labels, live search across UPC/title/brand/category, double-click a row for
-full details (nutrition JSON, thumbnail), and buttons for **Re-lookup**,
-**Quantity +1/−1**, **Delete**, and **Export CSV/JSON** (the export filename
-follows the current label).
+GUI highlights: macOS-inspired design with iOS color palette, custom
+flat buttons with hover effects, alternating table rows, **Database:**
+dropdown + **+ New database** dialog for switching labels, live search across
+UPC/title/brand/category, double-click a row for a **popover details window**
+(nutrition JSON, thumbnail, inline re-lookup), and action buttons for
+**Re-lookup**, **Quantity +1/−1**, **Delete**, and **Export CSV/JSON** via
+dropdown menu (the export filename follows the current label).
 
 ### CLI
 
@@ -141,7 +143,7 @@ in without losing your count.
 
 | File | Purpose |
 |---|---|
-| `scanner_app.py` | Tkinter GUI: scanner-burst detection, table, details window, export |
+| `scanner_app.py` | Tkinter GUI: scanner-burst detection, product table, `DetailPopover` (macOS-style details popup), database switching, export |
 | `barcode_scanner.py` | Terminal CLI: interactive scanning, one-shot mode, export/stats |
 | `inventory_db.py` | SQLite layer + UPCitemdb/Open Food Facts lookup + GTIN validation |
 | `test_inventory.py` | Offline unit tests (validation, burst detection, DB behaviour) |
