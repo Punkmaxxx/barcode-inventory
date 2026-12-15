@@ -10,16 +10,26 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
 ## Features
 
 - **Works with any HID barcode scanner** — no drivers, no vendor SDK.
-- **Product lookup** from two free, no-API-key sources (UPCitemdb + Open
-  Food Facts), merged into one record.
+- **Product lookup** from several free, no-API-key public databases (the
+  Open Food Facts family, UPCitemdb, OpenGtinDB, Open Library) checked in
+  order — the first source that has the product wins.
 - **Quantity tracking** — every re-scan increments `quantity_on_hand`.
 - **Labeled databases** — one SQLite file per aisle/section/store, switchable
-  from the GUI dropdown or with `--label` on the CLI.
+  from the GUI dropdown or with `--label` on the CLI; the GUI **Edit
+  databases…** popup reorders, copies, renames, clears and deletes them
+  (delete/clear ask for confirmation; Default is protected from rename/delete).
 - **GTIN validation** with check digits; invalid scans are warned about but
   still recorded.
+- **Editable entries** — double-click a product row to open an editable
+  product-details window: every database field is a text entry; **Save
+  changes** validates (prices, quantity, nutrition JSON) and writes back to
+  SQLite.
 - **Resilient lookups** — unknown codes are stored with
   `lookup_status = not_found` and can be re-looked-up later without losing
   counts.
+- **Ordered lookup queue** — rapid scans are queued and looked up one at a
+  time in scan order; flaky connections get brief automatic retries, so a
+  scan is never dropped or overtaken by the next one.
 - **Export** to CSV or JSON; search across UPC, title, brand and category.
 - **Offline unit tests** for validation, scanner-burst detection and DB
   behaviour.
@@ -74,9 +84,12 @@ python3 scanner_app.py --db /path/to/my.db      # explicit file outside database
 
 GUI highlights: macOS-inspired design with iOS color palette, custom
 flat buttons with hover effects, alternating table rows, **Database:**
-dropdown + **+ New database** dialog for switching labels, live search across
-UPC/title/brand/category, double-click a row for a **popover details window**
-(nutrition JSON, thumbnail, inline re-lookup), and action buttons for
+dropdown + **+ New database** dialog for switching labels, an **Edit
+databases…** popup for reordering, copying, renaming, clearing and deleting
+databases, live search across
+UPC/title/brand/category, double-click a row for an **editable product
+details window** (every field is a text entry, **Save changes** writes back
+to SQLite; nutrition JSON, thumbnail, inline re-lookup), and action buttons for
 **Re-lookup**, **Quantity +1/−1**, **Delete**, and **Export CSV/JSON** via
 dropdown menu (the export filename follows the current label).
 
@@ -105,9 +118,22 @@ Interactive commands: a bare UPC/EAN records a scan; also `list`, `stats`,
 Each label is its own SQLite file under `databases/`, named after the label:
 `Canned Goods` → `databases/canned-goods.db`.
 
-- **GUI**: pick a label from the **Database:** dropdown, or create one with
-  **New database…**. A lookup already in flight when you switch is dropped
-  rather than written into the wrong database.
+- **GUI**: pick a label from the **Database:** dropdown (the order there is
+  the saved order), or create one with **+ New database**. The **Edit
+  databases…** button next to it opens a popup where you can:
+  - reorder the list with **↑ Move up** / **↓ Move down** (saved to
+    `databases/order.json`, so the dropdown and CLI listings follow it),
+  - clone the selected database with **Copy database** — it gets the next
+    free numbered name (`Chips` → `Chips 2`, then `Chips 3`, …; copying
+    `Chips 2` continues the numbering),
+  - rename the selected database (the `.db` file is renamed, data kept),
+  - wipe all products with **Clear entries** (a confirmation dialog shows
+    the product/unit counts; the database and its label are kept),
+  - delete the selected database — the confirmation dialog shows the
+    product/unit counts before deleting.
+  The `Default` database can be reordered, copied and cleared, but is
+  protected from rename and delete. A lookup already in flight when you
+  switch is dropped rather than written into the wrong database.
 - **CLI**: pass `--label "Canned Goods"` to any command, or use the
   interactive `new` / `use` / `databases` commands.
 - `--db PATH` and `--label NAME` are mutually exclusive.
@@ -117,18 +143,37 @@ Each label is its own SQLite file under `databases/`, named after the label:
 
 ## Product information lookup
 
-For each new (or previously unknown) code, two free sources are queried and
-merged:
+For each new (or previously unknown) code the public sources are checked
+**in order**, and the first one that has the product wins — a "not found"
+simply moves on to the next source:
 
-| Source | What it provides |
-|---|---|
-| [UPCitemdb](https://www.upcitemdb.com) (trial endpoint) | Title, brand, manufacturer, description, category, size, model, color, lowest/highest recorded price + currency, images |
-| [Open Food Facts](https://world.openfoodfacts.org) | Name, brands, manufacturer place, categories, quantity/serving size, front image, allergens, ingredients, full nutriments JSON |
+| # | Source | Covers |
+|---|---|---|
+| 1 | [Open Food Facts](https://world.openfoodfacts.org) | food & drinks |
+| 2 | [Open Beauty Facts](https://world.openbeautyfacts.org) | cosmetics & hygiene |
+| 3 | [Open Pet Food Facts](https://world.openpetfoodfacts.org) | pet food |
+| 4 | [Open Products Facts](https://world.openproductsfacts.org) | other products |
+| 5 | [UPCitemdb](https://www.upcitemdb.com) (trial endpoint, ~100 lookups/day) | general retail: title, brand, manufacturer, description, category, size, model, color, lowest/highest price + currency, images |
+| 6 | [OpenGtinDB](https://opengtindb.org) | general EAN database (free demo queryid; may be rate-limited) |
+| 7 | [Open Library](https://openlibrary.org) | books — only queried for ISBN-13 codes (978/979) |
 
-If neither source knows the code (or the network is down), the scan is still
+The Open * Facts sources are unlimited and keyless, so they come first (and
+cover most groceries); UPCitemdb's small free daily quota is only spent when
+all of them miss. `lookup_sources` records which source answered.
+
+If no source knows the code (or the network is down), the scan is still
 saved with `lookup_status = not_found` and the quantity incremented.
 Re-scan the item later (or use **Re-lookup selected**) and the details fill
 in without losing your count.
+
+**Lookup queue (GUI):** lookups run in a single background worker, one
+scan at a time in the exact order they were scanned (FIFO). Scanning a batch
+of UPCs quickly just queues them — the header shows
+"Lookup queue: N waiting · M scans pending" until they are done. If the
+connection is spotty, a lookup that failed due to network errors is retried
+briefly (up to 3 attempts) before being saved as unknown; a clean "not
+found" from all sources is saved immediately. Scanning the same queued code
+again adds to its pending count instead of starting a second lookup.
 
 ## Database schema (`products` table, SQLite)
 

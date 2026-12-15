@@ -18,7 +18,48 @@
 ## Current state (handoff snapshot)
 
 - Working tree clean on `main`; README/HANDOFF updated.
-- `python3 -m unittest test_inventory`: **20/20 tests pass**.
+- `python3 -m unittest test_inventory`: **46/46 tests pass**.
+- **Linear lookup chain + FIFO queue** (2026-12-15) — `inventory_db.lookup_chain()`
+  tries `PROVIDERS` in order (openfoodfacts → openbeautyfacts →
+  openpetfoodfacts → openproductsfacts → upcitemdb → opengtindb →
+  openlibrary) and the first hit wins; returns `(info, hits, had_error)`.
+  Provider functions return `("found"|"not_found", fields)` and raise on
+  network errors; the chain skips errors (had_error=True), stops early after
+  two consecutive failures (connection down), and never waits on every host.
+  The GUI runs lookups through a single `_queue_worker` thread consuming
+  `_lookup_queue` FIFO (`(code, generation)`): `_inflight` holds pending
+  scan counts per code, `_queued` tracks queued/processing codes, header
+  shows a queue status badge (`_update_queue_status`), retries up to 3
+  attempts when `had_error` and still not found (sleeps `0.8*attempts` s),
+  and drops stale queued/results on database switch via `_generation`.
+  `_queue_refresh()` handles Re-lookup (delta 0, quantity unchanged).
+- **Editable product details** (2026-12-15) — double-clicking a row opens
+  `DetailPopover` as an editable form: every editable column of the products
+  table (`inventory_db.EDITABLE_FIELDS` — title, brand, manufacturer,
+  description, category, size, model, color, image_url, lowest/highest
+  price, currency, serving_size, allergens, ingredients, nutriments,
+  quantity_on_hand) is a prefilled text entry / text area. **Save changes**
+  validates (prices numeric-or-blank, quantity whole >= 0, nutriments valid
+  JSON or blank) and calls `InventoryDB.update_fields(upc, fields)` via the
+  app's `_save_product`, which logs the changed fields and refreshes the
+  list. Read-only columns (upc, lookup_status, lookup_sources, timestamps)
+  are never changed by edits. Explicit blanks clear a field (unlike the
+  lookup merge, which never overwrites with empty values).
+- **Edit databases popup** (2026-12-15) — `EditDatabasesDialog` opened from the
+  toolbar "Edit databases…" button: reorder labels with up/down (persisted
+  to `databases/order.json` via `DatabaseRegistry.set_order()`, honoured by
+  `list_labels()`/dropdown/CLI); **Copy database** (`DatabaseRegistry.copy()`:
+  SQLite backup-API clone to the next free `<label> <n>` name via
+  `copy_target()`, placed after the source in the saved order, works while
+  the source is open in the GUI); rename a label (`DatabaseRegistry.rename()`
+  renames `<slug>.db` + sidecars and keeps its position; the open DB is
+  closed and reopened under the new name); **Clear entries**
+  (`InventoryDB.clear_all()` + confirmation dialog; all product rows removed,
+  the database and its label are kept; the open DB refreshes table/stats);
+  delete a label (confirmation dialog shows product/unit counts and file
+  path; open DB switches to Default first). `Default` can be reordered,
+  copied and cleared but not renamed or deleted. "+ New database" stays on
+  the main toolbar.
 - No third-party dependencies are required; `databases/*.db` is git-ignored
   (runtime data stays local).
 - **GUI overhaul** (2026-12-14) — macOS-inspired redesign:
@@ -76,6 +117,41 @@ python3 -m unittest test_inventory -v                # tests
 - Labeled databases: one SQLite file per label under `databases/`; `--db` and
   `--label` are mutually exclusive; a legacy `inventory.db` is picked up as
   "Default".
+- Deleting a labeled database: Default is protected; deletion always goes
+  through `DatabaseRegistry.delete()` (closes the connection first for the
+  open DB, removes the `.db` and its `-wal`/`-shm` sidecars, prunes the
+  saved order).
+- Renaming a labeled database: `DatabaseRegistry.rename()` refuses Default,
+  empty labels, collisions and no-op renames; moves `.db` + sidecars; keeps
+  the position in the saved order. The GUI closes the connection first when
+  renaming the open database and reopens it under the new label.
+- Order: `DatabaseRegistry.set_order()` writes `databases/order.json`;
+  `list_labels()` returns saved-order labels first, then the rest
+  alphabetically. `_refresh_db_choices()` must NOT re-sort, or reordering in
+  the Edit databases popup won't show in the dropdown.
+- Copying a database: `DatabaseRegistry.copy()` uses SQLite's backup API
+  (safe while the source is open), targets the next free `<label> <n>`
+  (`copy_target()` continues numbering when copying e.g. `Chips 2` →
+  `Chips 3`), and is placed right after the source in the saved order.
+- Clearing entries: `InventoryDB.clear_all()` removes all product rows only —
+  the database file and label stay. The GUI confirms first (showing counts)
+  and refreshes the table/stats when the cleared database is the open one.
+- Manual edits: `InventoryDB.update_fields(upc, fields)` accepts only
+  `EDITABLE_FIELDS`, coerces prices (`None` for blank) and quantity (int,
+  clamps at 0), and clears text fields explicitly set to `""`. It never
+  touches `upc`, `lookup_status`, `lookup_sources` or timestamps other than
+  `updated_at`. The details dialog (`DetailPopover`) collects values from
+  its entries/text areas (`vars` / `text_widgets`), validates, and calls
+  `on_save(upc, fields) -> (ok, row_or_error)`.
+- Lookup robustness: `lookup_chain()` is the linear fallback (first hit
+  wins; providers return `("found"|"not_found", fields)` or raise; 2 errors
+  in a row ⇒ assume offline and stop; `had_error` tells the queue worker to
+  retry). `REQUEST_TIMEOUT = 10` per request. OpenGtinDB's demo `queryid`
+  (`400000000`) is often rate-limited (`error=5`) — treated as not_found.
+  The GUI queue is a single worker; never spawn a thread per scan again or
+  rapid scanning will overlap/rate-limit lookups. `_poll_results` reads
+  results `(code, info, hits, note, generation)` and applies the pending
+  `_inflight` delta as the quantity increment.
 - Switching databases in the GUI while a lookup is in flight must drop the
   result rather than write it into the wrong DB.
 
@@ -98,6 +174,11 @@ python3 -m unittest test_inventory -v                # tests
    truncates a dialog build if it happens inside a button command). Put
    padding in the `.pack()`/`.grid()` call instead. `tk.Frame`, `tk.Label`,
    `tk.Button` do accept `padx`/`pady`; `ttk.*` widgets generally do not.
+8. **Tk font tuples accept only ONE family**: passing the multi-family
+   `MAC["mono"] + (13,)` tuple raises `TclError: expected integer but got
+   "Menlo"` (and aborts the dialog build). Use `font_family("mono")` (or
+   `font_family("font")`) from `scanner_app.py`, which resolves the first
+   installed family once. All long-text areas in `DetailPopover` use it.
 
 ## Next steps / ideas
 

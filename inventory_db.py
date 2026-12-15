@@ -26,10 +26,9 @@ from pathlib import Path
 # --------------------------------------------------------------------------
 
 USER_AGENT = "BarcodeInventoryApp/1.0 (personal inventory; python-urllib)"
-REQUEST_TIMEOUT = 15  # seconds
+REQUEST_TIMEOUT = 10  # seconds per provider request
 
 UPCITEMDB_URL = "https://api.upcitemdb.com/prod/trial/lookup?upc={code}"
-OPENFOODFACTS_URL = "https://world.openfoodfacts.org/api/v2/product/{code}.json"
 
 # --------------------------------------------------------------------------
 # GTIN validation (UPC-A, EAN-13, EAN-8, GTIN-14, in-store codes...)
@@ -61,53 +60,28 @@ def normalize_code(raw: str) -> str:
 # Online lookup
 # --------------------------------------------------------------------------
 
-def _get_json(url: str):
+
+def _fetch_text(url: str) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
-        return json.loads(resp.read().decode("utf-8", "replace"))
+        return resp.read().decode("utf-8", "replace")
 
 
-def lookup_upcitemdb(code: str) -> dict:
-    """Return a partial product dict from UPCitemdb, or {} if not found."""
-    try:
-        data = _get_json(UPCITEMDB_URL.format(code=code))
-    except Exception:
-        return {}
-    items = data.get("items") or []
-    if not items:
-        return {}
-    it = items[0]
-    images = it.get("images") or []
-    offers = it.get("offers") or []
-    prices = [o.get("price") for o in offers
-              if isinstance(o, dict) and o.get("price") is not None]
-    return {
-        "title": it.get("title") or "",
-        "brand": it.get("brand") or "",
-        "manufacturer": it.get("manufacturer") or "",
-        "description": it.get("description") or "",
-        "category": it.get("category") or "",
-        "size": it.get("size") or "",
-        "model": it.get("model") or "",
-        "color": it.get("color") or "",
-        "image_url": images[0] if images else "",
-        "lowest_price": min(prices) if prices else None,
-        "highest_price": max(prices) if prices else None,
-        "currency": (offers[0].get("currency") if offers and isinstance(offers[0], dict) else "") or "",
-        "source": "upcitemdb",
-    }
+def _fetch_json(url: str):
+    return json.loads(_fetch_text(url))
 
 
-def lookup_openfoodfacts(code: str) -> dict:
-    """Return a partial product dict from Open Food Facts, or {} if not found."""
-    try:
-        data = _get_json(OPENFOODFACTS_URL.format(code=code))
-    except Exception:
-        return {}
-    if data.get("status") != 1:
-        return {}
-    p = data.get("product") or {}
-    # nutrient levels arrive as a dict; keep a compact JSON summary
+# Each provider function takes a barcode and returns (status, fields):
+#   ("found", {...}) | ("not_found", {})
+# Network / HTTP failures propagate as exceptions; the chain treats them as
+# errors (worth retrying) and continues with the next provider.
+
+OFF_FIELDS = ("product_name,brands,manufacturing_places,generic_name,"
+              "categories,quantity,serving_quantity,image_front_url,image_url,"
+              "nutriments,serving_size,allergens,ingredients_text")
+
+
+def _parse_off_product(p: dict) -> dict:
     nutriments = p.get("nutriments")
     return {
         "title": p.get("product_name") or "",
@@ -123,27 +97,180 @@ def lookup_openfoodfacts(code: str) -> dict:
         "serving_size": p.get("serving_size") or "",
         "allergens": p.get("allergens") or "",
         "ingredients": p.get("ingredients_text") or "",
-        "source": "openfoodfacts",
     }
 
 
-def lookup_and_report(code: str) -> tuple[dict, list[str]]:
-    """Merge both providers (UPCitemdb first, Open Food Facts fills gaps)
-    and return (merged_info, list_of_provider_names_that_hit)."""
-    merged: dict = {}
+def make_off_provider(host: str):
+    """Provider for one Open * Facts database host."""
+    def provider(code: str) -> tuple[str, dict]:
+        url = f"https://{host}/api/v2/product/{code}.json?fields={OFF_FIELDS}"
+        try:
+            data = _fetch_json(url)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:  # not found (or another Open * Facts type)
+                return "not_found", {}
+            raise
+        if data.get("status") != 1:
+            return "not_found", {}
+        return "found", _parse_off_product(data.get("product") or {})
+    return provider
+
+
+def provider_upcitemdb(code: str) -> tuple[str, dict]:
+    """UPCitemdb trial lookup (free, no key; ~100 requests/day)."""
+    try:
+        data = _fetch_json(UPCITEMDB_URL.format(code=code))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return "not_found", {}
+        raise
+    items = data.get("items") or []
+    if not items:
+        return "not_found", {}
+    it = items[0]
+    images = it.get("images") or []
+    offers = it.get("offers") or []
+    prices = [o.get("price") for o in offers
+              if isinstance(o, dict) and o.get("price") is not None]
+    currency = ""
+    if offers and isinstance(offers[0], dict):
+        currency = offers[0].get("currency") or ""
+    return "found", {
+        "title": it.get("title") or "",
+        "brand": it.get("brand") or "",
+        "manufacturer": it.get("manufacturer") or "",
+        "description": it.get("description") or "",
+        "category": it.get("category") or "",
+        "size": it.get("size") or "",
+        "model": it.get("model") or "",
+        "color": it.get("color") or "",
+        "image_url": images[0] if images else "",
+        "lowest_price": min(prices) if prices else None,
+        "highest_price": max(prices) if prices else None,
+        "currency": currency,
+    }
+
+
+OPENGTINDB_URL = ("https://opengtindb.org/?ean={code}&cmd=query"
+                  "&queryid=400000000")
+
+
+def parse_opengtindb(text: str) -> dict | None:
+    """Parse an opengtindb.org text response; None when it has no product."""
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line == "---" or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        fields[key.strip()] = value.strip()
+    if fields.get("error") != "0":
+        return None
+    title = fields.get("detailname") or fields.get("name") or ""
+    if not title:
+        return None
+    cats = [c for c in (fields.get("maincat"), fields.get("subcat")) if c]
+    return {
+        "title": title,
+        "brand": fields.get("vendor") or "",
+        "description": fields.get("descr") or "",
+        "category": " > ".join(cats),
+        "size": "",
+        "image_url": "",
+    }
+
+
+def provider_opengtindb(code: str) -> tuple[str, dict]:
+    """Open EAN / GTIN database (free demo queryid; may be rate-limited)."""
+    parsed = parse_opengtindb(_fetch_text(OPENGTINDB_URL.format(code=code)))
+    if not parsed:
+        return "not_found", {}
+    return "found", parsed
+
+
+def provider_openlibrary(code: str) -> tuple[str, dict]:
+    """Open Library ISBN lookup (books only: ISBN-13 codes 978/979)."""
+    if len(code) != 13 or not code.startswith(("978", "979")):
+        return "not_found", {}
+    url = f"https://openlibrary.org/isbn/{code}.json"
+    try:
+        data = _fetch_json(url)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return "not_found", {}
+        raise
+    if not isinstance(data, dict) or data.get("error") or not data.get("title"):
+        return "not_found", {}
+    publishers = data.get("publishers") or []
+    covers = data.get("covers") or []
+    pages = data.get("number_of_pages")
+    cover_id = covers[0] if covers and isinstance(covers[0], int) else 0
+    return "found", {
+        "title": data.get("title") or "",
+        "brand": publishers[0] if publishers else "",
+        "manufacturer": "",
+        "description": "",
+        "category": "Books",
+        "size": f"{pages} pages" if pages else "",
+        "model": "",
+        "color": "",
+        "image_url": (f"https://covers.openlibrary.org/b/id/{cover_id}-L.jpg"
+                      if cover_id > 0 else ""),
+        "nutriments": "",
+        "serving_size": "",
+        "allergens": "",
+        "ingredients": "",
+    }
+
+
+# Linear fallback order: the first provider that finds the product wins.
+# The Open * Facts family is unlimited and keyless, so it comes first (and
+# covers most groceries); UPCitemdb (100 free lookups/day) is only asked when
+# all Open * Facts databases miss; Open Library is gated to ISBN-13 codes.
+PROVIDERS = [
+    ("openfoodfacts", make_off_provider("world.openfoodfacts.org")),
+    ("openbeautyfacts", make_off_provider("world.openbeautyfacts.org")),
+    ("openpetfoodfacts", make_off_provider("world.openpetfoodfacts.org")),
+    ("openproductsfacts", make_off_provider("world.openproductsfacts.org")),
+    ("upcitemdb", provider_upcitemdb),
+    ("opengtindb", provider_opengtindb),
+    ("openlibrary", provider_openlibrary),
+]
+
+
+def lookup_chain(code: str) -> tuple[dict, list[str], bool]:
+    """Try providers in PROVIDERS order; the first hit wins.
+
+    "Not found" simply moves on to the next source. A provider exception
+    (timeout, DNS failure, HTTP error) sets ``had_error`` and also moves on;
+    after two consecutive failures with no clean answer the connection is
+    assumed to be down and the chain stops early instead of waiting on every
+    host. Returns (info, [hit_source], had_error).
+    """
     hits: list[str] = []
-    for name, fn in (("upcitemdb", lookup_upcitemdb),
-                     ("openfoodfacts", lookup_openfoodfacts)):
-        part = fn(code)
-        if part:
-            hits.append(name)
-        for key, value in part.items():
-            if key == "source":
-                continue
-            if key not in merged or merged[key] in ("", None):
-                merged[key] = value
-    merged["lookup_status"] = "found" if hits else "not_found"
-    return merged, hits
+    had_error = False
+    error_streak = 0
+    for name, provider in PROVIDERS:
+        try:
+            status, fields = provider(code)
+        except Exception:
+            had_error = True
+            error_streak += 1
+            if error_streak >= 2:
+                break
+            continue
+        error_streak = 0
+        if status == "found":
+            info = dict(fields)
+            info["lookup_status"] = "found"
+            return info, [name], had_error
+    return {"lookup_status": "not_found"}, hits, had_error
+
+
+def lookup_and_report(code: str) -> tuple[dict, list[str]]:
+    """Linear lookup with fallback: returns (info, [provider_that_hit])."""
+    info, hits, _had_error = lookup_chain(code)
+    return info, hits
 
 
 # --------------------------------------------------------------------------
@@ -188,6 +315,13 @@ ALL_FIELDS = ("upc", "title", "brand", "manufacturer", "description",
               "allergens", "ingredients", "nutriments", "lookup_status",
               "lookup_sources", "quantity_on_hand", "last_scanned_at",
               "created_at", "updated_at")
+
+# Columns a user may edit by hand from the product-details dialog.
+EDITABLE_FIELDS = ("title", "brand", "manufacturer", "description",
+                   "category", "size", "model", "color", "image_url",
+                   "lowest_price", "highest_price", "currency",
+                   "serving_size", "allergens", "ingredients",
+                   "nutriments", "quantity_on_hand")
 
 
 # --------------------------------------------------------------------------
@@ -245,7 +379,11 @@ class DatabaseRegistry:
         return self.path_for(label).is_file()
 
     def list_labels(self) -> list[str]:
-        """Display labels of existing database files, sorted."""
+        """Display labels of existing database files, in saved order.
+
+        Labels saved via set_order() come first, in that order; any other
+        existing labels follow alphabetically (so a fresh install is sorted).
+        """
         labels: list[str] = []
         if self.base_dir.is_dir():
             labels = [self.label_for_path(p)
@@ -253,7 +391,48 @@ class DatabaseRegistry:
         default_label = display_label(DEFAULT_DATABASE_LABEL)
         if self.legacy_path.is_file() and default_label not in labels:
             labels.append(default_label)
-        return sorted(set(labels))
+        existing = sorted(set(labels))
+        by_slug = {slugify(lbl): lbl for lbl in existing}
+        ordered: list[str] = []
+        for saved in self._load_order():
+            label = by_slug.get(slugify(saved))
+            if label and label not in ordered:
+                ordered.append(label)
+        for label in existing:
+            if label not in ordered:
+                ordered.append(label)
+        return ordered
+
+    # -- ordering ---------------------------------------------------------
+    @property
+    def order_path(self) -> Path:
+        return self.base_dir / "order.json"
+
+    def _load_order(self) -> list[str]:
+        try:
+            data = json.loads(self.order_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        if not isinstance(data, list):
+            return []
+        return [item for item in data if isinstance(item, str)]
+
+    def _save_order(self, labels: list[str]) -> None:
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        self.order_path.write_text(json.dumps(labels, indent=2),
+                                   encoding="utf-8")
+
+    def set_order(self, labels: list[str]) -> None:
+        """Persist the display order for the labeled databases."""
+        seen: set[str] = set()
+        normalized: list[str] = []
+        for label in labels:
+            slug = slugify(label)
+            if slug in seen:
+                continue
+            seen.add(slug)
+            normalized.append(display_label(slug))
+        self._save_order(normalized)
 
     # -- opening ----------------------------------------------------------
     def open(self, label: str) -> InventoryDB:
@@ -270,6 +449,124 @@ class DatabaseRegistry:
     def default_db(self) -> InventoryDB:
         """The database to open when no label/path was requested."""
         return self.open(DEFAULT_DATABASE_LABEL)
+
+    # -- deleting ---------------------------------------------------------
+    def delete(self, label: str) -> tuple[bool, str]:
+        """Delete a labeled database file (plus its SQLite -wal/-shm sidecars).
+
+        The 'default' database is protected -- it is the catch-all / legacy
+        location that holds the owner's main inventory. Deleting a label that
+        does not exist is refused. Returns (success, human-readable message).
+        Callers must close any open connection to the database first.
+        """
+        slug = slugify(label)
+        shown = display_label(slug)
+        if slug == DEFAULT_DATABASE_LABEL:
+            return False, "The Default database is protected and cannot be deleted."
+        path = self.path_for(label)
+        if not path.is_file():
+            return False, f"No database labeled '{shown}' exists."
+        for p in (path, Path(str(path) + "-wal"), Path(str(path) + "-shm")):
+            try:
+                p.unlink()
+            except FileNotFoundError:
+                pass
+        order = self._load_order()
+        if order:
+            kept = [lbl for lbl in order if slugify(lbl) != slug]
+            if kept != order:
+                self._save_order(kept)
+        return True, f"Deleted database '{shown}' ({path.name})."
+
+    def rename(self, old_label: str, new_label: str) -> tuple[bool, str]:
+        """Rename a labeled database file (moving -wal/-shm sidecars too).
+
+        The 'default' database is protected, as are collisions with an
+        existing label. Returns (success, human-readable message).
+        Callers must close any open connection to the database first.
+        """
+        if not (new_label or "").strip():
+            return False, "Enter a new label first."
+        old_slug = slugify(old_label)
+        new_slug = slugify(new_label)
+        old_shown = display_label(old_slug)
+        new_shown = display_label(new_slug)
+        if old_slug == DEFAULT_DATABASE_LABEL:
+            return False, "The Default database is protected and cannot be renamed."
+        src = self.path_for(old_label)
+        if not src.is_file():
+            return False, f"No database labeled '{old_shown}' exists."
+        if new_slug == old_slug:
+            return False, f"The database is already labeled '{old_shown}'."
+        dst = self.path_for(new_label)
+        if dst.exists():
+            return False, f"A database labeled '{new_shown}' already exists."
+        for suffix in ("", "-wal", "-shm"):
+            s = Path(str(src) + suffix)
+            if s.exists():
+                s.rename(Path(str(dst) + suffix))
+        order = self._load_order()
+        if order:
+            updated = [new_shown if slugify(lbl) == old_slug else lbl
+                       for lbl in order]
+            if updated != order:
+                self._save_order(updated)
+        return True, f"Renamed '{old_shown}' to '{new_shown}' ({dst.name})."
+
+    # -- copying ----------------------------------------------------------
+    def copy_target(self, label: str) -> str:
+        """Next free label for a copy: '<label> 2', '<label> 3', ...
+
+        If the selected label is itself a numbered copy (e.g. 'Chips 2') and
+        its base ('Chips') exists, numbering continues from the base, so
+        copying 'Chips 2' gives 'Chips 3' rather than 'Chips 2 2'.
+        """
+        base = display_label(slugify(label))
+        m = re.match(r"^(.*?)\s+\d+$", base)
+        if m and m.group(1).strip() and self.exists(m.group(1).strip()):
+            base = m.group(1).strip()
+        n = 2
+        while self.exists(f"{base} {n}"):
+            n += 1
+        return f"{base} {n}"
+
+    def copy(self, label: str) -> tuple[bool, str]:
+        """Clone a labeled database to the next free '<label> <n>' name.
+
+        Uses SQLite's backup API so the copy is complete and consistent even
+        if the source database is open in the GUI. The copy is placed right
+        after the source in the saved order, when an order exists.
+        Returns (success, human-readable message).
+        """
+        src_shown = display_label(slugify(label))
+        if not self.exists(label):
+            return False, f"No database labeled '{src_shown}' exists."
+        src_path = (self.legacy_path
+                    if slugify(label) == DEFAULT_DATABASE_LABEL
+                    and self.legacy_path.is_file()
+                    else self.path_for(label))
+        target = self.copy_target(label)
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        dst_path = self.path_for(target)
+        src = sqlite3.connect(str(src_path))
+        try:
+            dst = sqlite3.connect(str(dst_path))
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        order = self._load_order()
+        if order:
+            idx = next((i for i, lbl in enumerate(order)
+                        if slugify(lbl) == slugify(label)), None)
+            if idx is not None and slugify(target) not in {
+                    slugify(x) for x in order}:
+                order.insert(idx + 1, target)
+                self._save_order(order)
+        return True, (f"Copied '{src_shown}' to '{target}' "
+                      f"({dst_path.name}).")
 
     # -- reporting --------------------------------------------------------
     def total_stats(self) -> list[tuple[str, dict]]:
@@ -383,6 +680,58 @@ class InventoryDB:
                 "DELETE FROM products WHERE upc = ?", (code,))
             self.conn.commit()
             return cur.rowcount > 0
+
+    def clear_all(self) -> int:
+        """Delete every product row (the database itself is kept).
+
+        Returns the number of entries removed.
+        """
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM products")
+            self.conn.commit()
+            return max(0, cur.rowcount)
+
+    def update_fields(self, code: str, fields: dict) -> dict | None:
+        """Update manually edited fields for one product row.
+
+        Unlike record_scan(), an explicit empty text value clears the field
+        (the user meant it). Price fields accept None/blank for 'unset';
+        quantity_on_hand must be an integer (negatives clamp to 0). Unknown
+        or read-only keys are ignored. Returns the updated row, or None if
+        the UPC is not in the database. Raises ValueError for bad numbers.
+        """
+        updates: dict = {}
+        for key, value in fields.items():
+            if key not in EDITABLE_FIELDS:
+                continue
+            if key in ("lowest_price", "highest_price"):
+                if value is None or str(value).strip() == "":
+                    updates[key] = None
+                else:
+                    try:
+                        updates[key] = float(value)
+                    except (TypeError, ValueError):
+                        raise ValueError(
+                            f"{key.replace('_', ' ')} must be a number")
+            elif key == "quantity_on_hand":
+                try:
+                    updates[key] = max(0, int(value))
+                except (TypeError, ValueError):
+                    raise ValueError(
+                        "quantity on hand must be a whole number")
+            else:
+                updates[key] = "" if value is None else str(value)
+        with self._lock:
+            if self.get(code) is None:
+                return None
+            if updates:
+                updates["updated_at"] = self._now()
+                sets = ", ".join(f"{col} = ?" for col in updates)
+                self.conn.execute(
+                    f"UPDATE products SET {sets} WHERE upc = ?",
+                    [*updates.values(), code])
+                self.conn.commit()
+            return self.get(code)
 
     # -- reads ------------------------------------------------------------
     def get(self, code: str) -> dict | None:

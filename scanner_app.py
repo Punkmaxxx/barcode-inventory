@@ -12,7 +12,9 @@ stored in SQLite, and every scan increments quantity_on_hand.
 
 Databases are labeled (for example, one per grocery-store aisle). Pick a
 label in the Database dropdown; "New database..." creates a labeled
-database and switches to it. Each label is a file in the databases/
+database and switches to it, and "Edit databases..." opens a popup to
+reorder, copy, rename, clear or delete labeled databases (Default is
+protected from rename/delete). Each label is a file in the databases/
 folder next to this script (``Canned Goods`` -> ``databases/canned-goods.db``).
 """
 
@@ -31,10 +33,11 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
+import tkinter.font as tkfont
 
 from inventory_db import (ALL_FIELDS, DEFAULT_DATABASE_LABEL,
                           DatabaseRegistry, InventoryDB, display_label,
-                          is_valid_gtin, lookup_and_report, normalize_code,
+                          is_valid_gtin, lookup_chain, normalize_code,
                           slugify)
 
 try:  # pillow is optional - details window still shows the image URL
@@ -135,6 +138,29 @@ def setup_mac_style(style: ttk.Style) -> None:
     style.configure("TSeparator", background=MAC["separator"])
 
 
+_FONT_FAMILY: dict[str, str] = {}
+
+
+def font_family(kind: str) -> str:
+    """First installed family from MAC[kind] ('font' or 'mono').
+
+    Tk accepts only a SINGLE family in a font tuple -- passing the whole
+    fallback tuple (e.g. MAC["mono"] + (13,)) raises TclError 'expected
+    integer' -- so resolve one installed family once and cache it.
+    """
+    if kind in _FONT_FAMILY:
+        return _FONT_FAMILY[kind]
+    candidates = MAC["mono"] if kind == "mono" else MAC["font"]
+    fallback = "Courier" if kind == "mono" else "Helvetica"
+    try:
+        available = set(tkfont.families())
+    except Exception:
+        return fallback  # no Tk root yet: don't cache
+    pick = next((fam for fam in candidates if fam in available), fallback)
+    _FONT_FAMILY[kind] = pick
+    return pick
+
+
 def is_rapid_sequence(times, max_gap: float = 0.08) -> bool:
     """True when every keystroke followed the previous within max_gap
     seconds. Scanners type in ~1-20 ms bursts; humans are much slower."""
@@ -146,147 +172,181 @@ def is_rapid_sequence(times, max_gap: float = 0.08) -> bool:
 # ── Product detail popover ───────────────────────────────────────────
 
 class DetailPopover(tk.Toplevel):
-    """A macOS-style popover for product details."""
+    """Editable product-details popover (opened by double-clicking a row).
 
-    def __init__(self, parent, row: dict, on_refresh=None):
+    Every editable database field is shown as a text entry (or a text area
+    for long text / nutrition JSON) prefilled with the current value.
+    "Save changes" validates the values and writes them through the
+    ``on_save(upc, fields) -> (ok, row_or_error)`` callback.
+    """
+
+    PRICE_FIELDS = ("lowest_price", "highest_price")
+
+    def __init__(self, parent, row: dict, on_refresh=None, on_save=None):
         super().__init__(parent)
-        self.row = row
+        self.row = dict(row)
         self.on_refresh = on_refresh
+        self.on_save = on_save
         self.title(f"{row['upc']} — Product Details")
         self.configure(bg=MAC["card"])
         self.resizable(True, True)
-        self.minsize(520, 400)
+        self.minsize(660, 600)
+        self.geometry("700x820")
 
-        # Main card container
-        outer = tk.Frame(self, bg=MAC["card"], padx=20, pady=20)
+        outer = tk.Frame(self, bg=MAC["card"], padx=20, pady=16)
         outer.pack(fill="both", expand=True)
 
-        # Product title
-        title_text = row["title"] or "(unknown product)"
-        tk.Label(outer, text=title_text, font=MAC["font"] + (16, "bold"),
-                 fg=MAC["text"], bg=MAC["card"], anchor="w").pack(fill="x")
-
-        # UPC & lookup status badge
+        # Header: UPC + lookup badge + save status
         meta = tk.Frame(outer, bg=MAC["card"])
-        meta.pack(fill="x", pady=(4, 12))
-        tk.Label(meta, text=row["upc"], font=MAC["mono"] + (12,),
-                 fg=MAC["secondary"], bg=MAC["card"]).pack(side="left")
-        status = row.get("lookup_status", "")
-        if status == "found":
-            badge_fg = MAC["green"]
-            badge_text = "✓ Identified online"
-        else:
-            badge_fg = MAC["orange"]
-            badge_text = "? Not found online"
-        tk.Label(meta, text=badge_text, font=MAC["font"] + (10,),
-                 fg=badge_fg, bg=MAC["card"]).pack(side="left", padx=(12, 0))
+        meta.pack(fill="x", pady=(0, 8))
+        tk.Label(meta, text=row["upc"], font=(font_family("mono"), 13),
+                 fg=MAC["text"], bg=MAC["card"]).pack(side="left")
+        self.badge_label = tk.Label(meta, text="", font=MAC["font"] + (10,),
+                                    bg=MAC["card"])
+        self.badge_label.pack(side="left", padx=(12, 0))
+        self.status_label = tk.Label(meta, text="",
+                                     font=MAC["font"] + (10, "bold"),
+                                     fg=MAC["green"], bg=MAC["card"])
+        self.status_label.pack(side="right")
 
-        ttk.Separator(outer, orient="horizontal").pack(fill="x", pady=(0, 12))
+        ttk.Separator(outer, orient="horizontal").pack(fill="x", pady=(0, 10))
 
-        # Two-column grid
-        grid = tk.Frame(outer, bg=MAC["card"])
-        grid.pack(fill="both", expand=True)
-        grid.columnconfigure(1, weight=1)
+        # Editable form: label/entry pairs (two per row); long fields span.
+        form = tk.Frame(outer, bg=MAC["card"])
+        form.pack(fill="both", expand=True)
+        form.columnconfigure(1, weight=1)
+        form.columnconfigure(3, weight=1)
 
-        def fmt_price(key):
+        self.vars: dict[str, tk.StringVar] = {}
+        self.text_widgets: dict[str, tk.Text] = {}
+
+        def text_value(key):
+            val = row.get(key)
+            return "" if val is None else str(val)
+
+        def price_value(key):
             val = row.get(key)
             if val is None or val == "":
-                return "—"
-            cur = row.get("currency") or ""
+                return ""
             try:
-                return f"{cur} {float(val):,.2f}".strip()
+                return f"{float(val):g}"
             except (TypeError, ValueError):
                 return str(val)
 
-        fields = [
-            ("Brand", row.get("brand") or "—"),
-            ("Manufacturer", row.get("manufacturer") or "—"),
-            ("Category", row.get("category") or "—"),
-            ("Size", row.get("size") or "—"),
-            ("Model", row.get("model") or "—"),
-            ("Color", row.get("color") or "—"),
-            ("Lowest price", fmt_price("lowest_price")),
-            ("Highest price", fmt_price("highest_price")),
-            ("Serving size", row.get("serving_size") or "—"),
-            ("Quantity on hand", str(row.get("quantity_on_hand", 0))),
-            ("Last scanned", row.get("last_scanned_at") or "—"),
-            ("First added", row.get("created_at") or "—"),
-        ]
+        def clear_status(event=None):
+            self.status_label.configure(text="")
 
-        for i, (label, value) in enumerate(fields):
-            tk.Label(grid, text=label, font=MAC["font"] + (11, "bold"),
-                     fg=MAC["secondary"], bg=MAC["card"], anchor="e",
-                     width=16).grid(row=i, column=0, sticky="ne", padx=(0, 10), pady=2)
-            tk.Label(grid, text=value, font=MAC["font"] + (11,),
-                     fg=MAC["text"], bg=MAC["card"], anchor="w",
-                     wraplength=400, justify="left").grid(row=i, column=1, sticky="w", pady=2)
+        def make_entry(parent_frame, key, initial):
+            var = tk.StringVar(value=initial)
+            entry = tk.Entry(parent_frame, textvariable=var,
+                             font=MAC["font"] + (11,),
+                             bg="white", fg=MAC["text"],
+                             relief="solid", borderwidth=1,
+                             insertbackground=MAC["text"])
+            entry.bind("<Key>", clear_status)
+            self.vars[key] = var
+            return entry
 
-        # Nutrition
-        r = len(fields)
-        if row.get("nutriments"):
-            tk.Label(grid, text="Nutrition", font=MAC["font"] + (11, "bold"),
-                     fg=MAC["secondary"], bg=MAC["card"], anchor="e",
-                     width=16).grid(row=r, column=0, sticky="ne", padx=(0, 10), pady=(8, 0))
-            try:
-                pretty = json.dumps(json.loads(row["nutriments"]), indent=2)[:1500]
-            except Exception:
-                pretty = row["nutriments"][:1500]
-            nutr_text = tk.Text(grid, height=6, wrap="word",
-                                font=MAC["mono"] + (10,),
-                                bg=MAC["sidebar"], fg=MAC["text"],
-                                relief="flat", borderwidth=0,
-                                padx=8, pady=6)
-            nutr_text.insert("1.0", pretty)
-            nutr_text.configure(state="disabled")
-            nutr_text.grid(row=r, column=1, sticky="ew", pady=(8, 0), padx=(0, 20))
+        def make_text(parent_frame, key, initial, height, mono=False):
+            widget = tk.Text(parent_frame, height=height, wrap="word",
+                             font=((font_family("mono"), 10) if mono
+                                   else MAC["font"] + (10,)),
+                             bg="white", fg=MAC["text"],
+                             relief="solid", borderwidth=1,
+                             insertbackground=MAC["text"], padx=6, pady=4)
+            widget.insert("1.0", initial)
+            widget.bind("<Key>", clear_status)
+            self.text_widgets[key] = widget
+            return widget
 
-        # Allergens / Ingredients expandable
-        r2 = r + 1
-        for field_name, field_key in [("Allergens", "allergens"), ("Ingredients", "ingredients")]:
-            val = row.get(field_key)
-            if val and val not in ("", "—"):
-                tk.Label(grid, text=field_name, font=MAC["font"] + (11, "bold"),
-                         fg=MAC["secondary"], bg=MAC["card"], anchor="e",
-                         width=16).grid(row=r2, column=0, sticky="ne", padx=(0, 10), pady=(8, 0))
-                tk.Label(grid, text=val[:300], font=MAC["font"] + (10,),
-                         fg=MAC["text"], bg=MAC["card"], anchor="w",
-                         wraplength=400, justify="left").grid(
-                    row=r2, column=1, sticky="w", pady=(8, 0))
-                r2 += 1
+        grid_row = 0
+
+        def add_pair(left, right):
+            nonlocal grid_row
+            pairs = [left] + ([right] if right else [])
+            for idx, (text, key) in enumerate(pairs):
+                lcol, ecol = idx * 2, idx * 2 + 1
+                tk.Label(form, text=text, font=MAC["font"] + (10, "bold"),
+                         fg=MAC["secondary"], bg=MAC["card"], anchor="e").grid(
+                    row=grid_row, column=lcol, sticky="e",
+                    padx=(0, 4) if idx == 0 else (10, 4), pady=3)
+                initial = (price_value(key) if key in self.PRICE_FIELDS
+                           else text_value(key))
+                make_entry(form, key, initial).grid(
+                    row=grid_row, column=ecol, sticky="ew", pady=3,
+                    padx=(0, 0) if (idx == 1 or not right) else (0, 4))
+            grid_row += 1
+
+        def add_full(text, key, widget_kind="entry", height=3, mono=False):
+            nonlocal grid_row
+            tk.Label(form, text=text, font=MAC["font"] + (10, "bold"),
+                     fg=MAC["secondary"], bg=MAC["card"], anchor="e").grid(
+                row=grid_row, column=0, sticky="e", padx=(0, 4), pady=3)
+            if widget_kind == "entry":
+                widget = make_entry(form, key, text_value(key))
+            else:
+                widget = make_text(form, key, text_value(key), height, mono)
+            widget.grid(row=grid_row, column=1, columnspan=3, sticky="ew",
+                        pady=3)
+            grid_row += 1
+
+        add_full("Product name", "title")
+        add_pair(("Brand", "brand"), ("Size", "size"))
+        add_pair(("Manufacturer", "manufacturer"), ("Category", "category"))
+        add_pair(("Model", "model"), ("Color", "color"))
+        add_pair(("Quantity on hand", "quantity_on_hand"),
+                 ("Currency", "currency"))
+        add_pair(("Lowest price", "lowest_price"),
+                 ("Highest price", "highest_price"))
+        add_pair(("Serving size", "serving_size"), None)
+        add_full("Image URL", "image_url")
+        add_full("Description", "description", "text", 2)
+        add_full("Allergens", "allergens", "text", 2)
+        add_full("Ingredients", "ingredients", "text", 3)
+        add_full("Nutrition (JSON)", "nutriments", "text", 5, mono=True)
+
+        # Timestamps footer
+        self.info_var = tk.StringVar(value="")
+        tk.Label(outer, textvariable=self.info_var, font=MAC["font"] + (9,),
+                 fg=MAC["secondary"], bg=MAC["card"], anchor="w",
+                 justify="left", wraplength=640).pack(
+            fill="x", pady=(8, 0))
 
         # Buttons row
         btn_row = tk.Frame(outer, bg=MAC["card"])
-        btn_row.pack(fill="x", pady=(16, 0))
-
+        btn_row.pack(fill="x", pady=(10, 0))
+        self._mac_button(btn_row, "Save changes", self._save,
+                         primary=True).pack(side="left", padx=(0, 8))
         if row.get("image_url"):
-            btn = self._mac_button(btn_row, "Open product image",
-                                   lambda: webbrowser.open(row["image_url"]))
-            btn.pack(side="left", padx=(0, 8))
-
+            self._mac_button(
+                btn_row, "Open product image",
+                lambda: webbrowser.open(self.row.get("image_url") or "")
+            ).pack(side="left", padx=(0, 8))
         if self.on_refresh:
-            btn = self._mac_button(btn_row, "Re-lookup",
-                                   lambda: self._do_refresh())
-            btn.pack(side="left", padx=(0, 8))
+            self._mac_button(btn_row, "Re-lookup",
+                             lambda: self._do_refresh()).pack(
+                side="left", padx=(0, 8))
+        self._mac_button(btn_row, "Close", self.destroy).pack(side="right")
 
-        self._mac_button(btn_row, "Close", self.destroy).pack(side="left")
-
-        # Optional thumbnail
-        img_label = tk.Label(outer, bg=MAC["card"])
-        img_label.pack(pady=(12, 0))
-
+        # Optional thumbnail (fetched in a thread; Pillow only)
+        self._img_label = None
         if row.get("image_url") and Image is not None:
+            self._img_label = tk.Label(outer, bg=MAC["card"])
+            self._img_label.pack(pady=(8, 0))
             url = row["image_url"]
+
             def _show(data):
                 if not self.winfo_exists():
                     return
                 try:
                     img = Image.open(io.BytesIO(data))
-                    img.thumbnail((200, 200))
+                    img.thumbnail((180, 180))
                     photo = ImageTk.PhotoImage(img)
                     self._photo = photo
-                    img_label.configure(image=photo, text="")
+                    self._img_label.configure(image=photo, text="")
                 except Exception:
                     pass
+
             def _fetch():
                 try:
                     req = urllib.request.Request(
@@ -295,10 +355,81 @@ class DetailPopover(tk.Toplevel):
                     self.after(0, lambda: _show(data))
                 except Exception:
                     pass
+
             threading.Thread(target=_fetch, daemon=True).start()
 
+        self._refresh_info()
+        self.bind("<Escape>", lambda e: self.destroy())
         self.lift()
         self.focus_set()
+
+    # -- editing -----------------------------------------------------------
+    @staticmethod
+    def _short_ts(value) -> str:
+        if not value:
+            return "—"
+        return str(value).replace("T", " ")[:19]
+
+    def _refresh_info(self) -> None:
+        r = self.row
+        self.info_var.set(
+            f"Added {self._short_ts(r.get('created_at'))}   ·   "
+            f"Last scanned {self._short_ts(r.get('last_scanned_at'))}   ·   "
+            f"Updated {self._short_ts(r.get('updated_at'))}")
+        if r.get("lookup_status") == "found":
+            self.badge_label.configure(text="✓ Identified online",
+                                       fg=MAC["green"])
+        else:
+            self.badge_label.configure(text="? Not found online",
+                                       fg=MAC["orange"])
+
+    def _collect_fields(self) -> tuple[dict | None, str]:
+        """Read the form widgets into a fields dict: (fields, error)."""
+        fields: dict = {key: var.get() for key, var in self.vars.items()}
+        for key, widget in self.text_widgets.items():
+            fields[key] = widget.get("1.0", "end-1c")
+        for key in self.PRICE_FIELDS:
+            raw = fields.get(key, "").strip()
+            if raw == "":
+                fields[key] = None
+            else:
+                try:
+                    fields[key] = float(raw.replace(",", "."))
+                except ValueError:
+                    return None, (f"{key.replace('_', ' ').capitalize()} "
+                                  "must be a number (or left blank).")
+        try:
+            fields["quantity_on_hand"] = int(
+                str(fields.get("quantity_on_hand", "")).strip())
+        except ValueError:
+            return None, "Quantity on hand must be a whole number."
+        if fields["quantity_on_hand"] < 0:
+            return None, "Quantity on hand cannot be negative."
+        nutr = fields.get("nutriments", "").strip()
+        if nutr:
+            try:
+                fields["nutriments"] = json.dumps(json.loads(nutr))
+            except ValueError:
+                return None, "Nutrition must be valid JSON, or left blank."
+        else:
+            fields["nutriments"] = ""
+        return fields, ""
+
+    def _save(self) -> None:
+        """Validate the form and persist it through the on_save callback."""
+        fields, error = self._collect_fields()
+        if error:
+            messagebox.showwarning("Edit product", error, parent=self)
+            return
+        if self.on_save is None:
+            return
+        ok, result = self.on_save(self.row["upc"], fields)
+        if not ok:
+            messagebox.showerror("Edit product", str(result), parent=self)
+            return
+        self.row.update(result)
+        self._refresh_info()
+        self.status_label.configure(text="Saved ✓", fg=MAC["green"])
 
     def _do_refresh(self):
         if self.on_refresh:
@@ -306,8 +437,19 @@ class DetailPopover(tk.Toplevel):
             self.destroy()
 
     @staticmethod
-    def _mac_button(parent, text, command):
-        """Create a macOS-style button."""
+    def _mac_button(parent, text, command, primary=False):
+        """Create a macOS-style button (primary = filled accent button)."""
+        if primary:
+            btn = tk.Button(parent, text=text, command=command,
+                            font=MAC["font"] + (11,),
+                            bg=MAC["accent"], fg="white",
+                            activebackground=MAC["accent_hover"],
+                            activeforeground="white",
+                            relief="flat", borderwidth=0,
+                            padx=14, pady=4, cursor="hand2")
+            btn.bind("<Enter>", lambda e: btn.configure(bg=MAC["accent_hover"]))
+            btn.bind("<Leave>", lambda e: btn.configure(bg=MAC["accent"]))
+            return btn
         btn = tk.Button(parent, text=text, command=command,
                         font=MAC["font"] + (11,),
                         bg=MAC["card"], fg=MAC["accent"],
@@ -318,6 +460,300 @@ class DetailPopover(tk.Toplevel):
         btn.bind("<Enter>", lambda e: btn.configure(bg=MAC["separator"]))
         btn.bind("<Leave>", lambda e: btn.configure(bg=MAC["card"]))
         return btn
+
+
+# ── Edit databases dialog ────────────────────────────────────────────
+
+class EditDatabasesDialog(tk.Toplevel):
+    """Popup for managing labeled databases: reorder, rename, delete.
+
+    Creating a database stays on the main toolbar ("+ New database"); this
+    dialog handles everything else. The list order here is the order shown
+    in the Database dropdown and is persisted via DatabaseRegistry.set_order().
+    The Default database can be reordered but not renamed or deleted.
+    """
+
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.app = app
+        self.title("Edit databases")
+        self.configure(bg=MAC["card"])
+        self.geometry("480x460")
+        self.minsize(440, 420)
+        self.resizable(False, False)
+        self.transient(parent)
+
+        tk.Label(self, text="Edit databases", font=MAC["font"] + (16, "bold"),
+                 fg=MAC["text"], bg=MAC["card"]).pack(anchor="w", padx=20,
+                                                     pady=(18, 2))
+        tk.Label(self,
+                 text="Reorder with the arrows, copy a database, or select one "
+                      "to rename, clear, or delete it. This order is the "
+                      "Database dropdown order.",
+                 font=MAC["font"] + (11,), fg=MAC["secondary"], bg=MAC["card"],
+                 justify="left", wraplength=430).pack(anchor="w", padx=20,
+                                                      pady=(0, 10))
+
+        list_frame = tk.Frame(self, bg=MAC["card"])
+        list_frame.pack(fill="both", expand=True, padx=20)
+        self.listbox = tk.Listbox(
+            list_frame, font=MAC["font"] + (12,), bg=MAC["card"], fg=MAC["text"],
+            selectbackground=MAC["accent"], selectforeground="white",
+            relief="solid", borderwidth=1, highlightthickness=0,
+            activestyle="none", exportselection=False)
+        self.listbox.pack(side="left", fill="both", expand=True)
+        scroll = ttk.Scrollbar(list_frame, orient="vertical",
+                               command=self.listbox.yview)
+        self.listbox.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.listbox.bind("<<ListboxSelect>>", lambda e: self._update_info())
+        self.listbox.bind("<Double-1>", lambda e: self._rename_ui())
+
+        self.info_var = tk.StringVar(value="")
+        tk.Label(self, textvariable=self.info_var, font=MAC["font"] + (10,),
+                 fg=MAC["secondary"], bg=MAC["card"], anchor="w").pack(
+            fill="x", padx=20, pady=(6, 0))
+
+        btns = tk.Frame(self, bg=MAC["card"])
+        btns.pack(fill="x", padx=20, pady=(10, 16))
+        row1 = tk.Frame(btns, bg=MAC["card"])
+        row1.pack(fill="x")
+        self._btn(row1, "↑ Move up", self._move_up, MAC["text"]).pack(
+            side="left", padx=(0, 4))
+        self._btn(row1, "↓ Move down", self._move_down, MAC["text"]).pack(
+            side="left", padx=(0, 4))
+        self._btn(row1, "Rename…", self._rename_ui, MAC["text"]).pack(
+            side="left", padx=(0, 4))
+        self._btn(row1, "Copy database", self._copy_ui, MAC["text"]).pack(
+            side="left", padx=(0, 4))
+        self._btn(row1, "Done", self.destroy, MAC["accent"]).pack(side="right")
+        row2 = tk.Frame(btns, bg=MAC["card"])
+        row2.pack(fill="x", pady=(6, 0))
+        self._btn(row2, "Clear entries", self._clear_ui, MAC["orange"]).pack(
+            side="left", padx=(0, 4))
+        self._btn(row2, "Delete…", self._delete_ui, MAC["red"]).pack(side="left")
+
+        self._reload()
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.update_idletasks()
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self.listbox.focus_set()
+
+    # -- helpers ---------------------------------------------------------
+    @staticmethod
+    def _btn(parent, text, command, fg):
+        btn = tk.Button(parent, text=text, command=command,
+                        font=MAC["font"] + (11,), bg=MAC["card"], fg=fg,
+                        activebackground=MAC["separator"], activeforeground=fg,
+                        relief="flat", borderwidth=0,
+                        padx=9, pady=3, cursor="hand2")
+        btn.bind("<Enter>", lambda e, b=btn: b.configure(bg=MAC["separator"]))
+        btn.bind("<Leave>", lambda e, b=btn: b.configure(bg=MAC["card"]))
+        return btn
+
+    def _selected_label(self) -> str | None:
+        sel = self.listbox.curselection()
+        return self.listbox.get(sel[0]) if sel else None
+
+    def _reload(self, select: str | None = None) -> None:
+        labels = self.app.registry.list_labels()
+        self.listbox.delete(0, "end")
+        for lbl in labels:
+            self.listbox.insert("end", lbl)
+        if labels:
+            target = 0
+            if select:
+                for i, lbl in enumerate(labels):
+                    if slugify(lbl) == slugify(select):
+                        target = i
+                        break
+            self.listbox.selection_set(target)
+            self.listbox.see(target)
+        self._update_info()
+
+    def _update_info(self) -> None:
+        label = self._selected_label()
+        if not label:
+            self.info_var.set("")
+            return
+        s = self.app.database_stats(label)
+        current = ("  ·  current"
+                   if slugify(label) == slugify(self.app.label) else "")
+        self.info_var.set(
+            f"{s['products']} products  ·  {s['units']} units on hand{current}")
+
+    # -- reorder ---------------------------------------------------------
+    def _move(self, delta: int) -> None:
+        sel = self.listbox.curselection()
+        if not sel:
+            return
+        i = sel[0]
+        labels = list(self.app.registry.list_labels())
+        j = i + delta
+        if j < 0 or j >= len(labels):
+            return
+        labels[i], labels[j] = labels[j], labels[i]
+        self.app.registry.set_order(labels)
+        self._reload(select=labels[j])
+        self.app._refresh_db_choices()
+        self.app._log(f"Database order: {', '.join(labels)}")
+
+    def _move_up(self) -> None:
+        self._move(-1)
+
+    def _move_down(self) -> None:
+        self._move(1)
+
+    # -- copy ------------------------------------------------------------
+    def _copy_ui(self) -> None:
+        label = self._selected_label()
+        if not label:
+            return
+        target = self.app.registry.copy_target(label)
+        ok, message = self.app.copy_database(label)
+        self._reload(select=target if ok else label)
+        if not ok:
+            messagebox.showerror("Copy database", message, parent=self)
+
+    # -- clear entries ---------------------------------------------------
+    def _clear_ui(self) -> None:
+        label = self._selected_label()
+        if not label:
+            return
+        s = self.app.database_stats(label)
+        if s["products"] == 0:
+            messagebox.showinfo(
+                "Clear entries",
+                f"Database '{label}' has no entries to clear.",
+                parent=self)
+            return
+        confirmed = messagebox.askyesno(
+            "Clear entries",
+            f"Clear all entries from database '{label}'?\n\n"
+            f"{s['products']} products and {s['units']} units on hand will be "
+            f"removed. The database itself is kept.\n\n"
+            "This cannot be undone.",
+            icon="warning", default="no", parent=self)
+        if not confirmed:
+            self.app._log(f"Clear entries in '{label}' cancelled.")
+            return
+        ok, removed = self.app.clear_database(label)
+        self._reload(select=label)
+        if not ok:
+            messagebox.showerror("Clear entries",
+                                 f"Could not clear '{label}'.",
+                                 parent=self)
+
+    # -- rename ----------------------------------------------------------
+    def _rename_ui(self) -> None:
+        old = self._selected_label()
+        if not old:
+            return
+        if slugify(old) == DEFAULT_DATABASE_LABEL:
+            messagebox.showwarning(
+                "Rename database",
+                "The Default database is protected and cannot be renamed.",
+                parent=self)
+            return
+        new = self._ask_label("Rename database", f"New label for '{old}':", old)
+        if not new or slugify(new) == slugify(old):
+            return
+        ok, message = self.app.rename_database(old, new)
+        self._reload(select=new if ok else old)
+        if not ok:
+            messagebox.showerror("Rename database", message, parent=self)
+
+    def _ask_label(self, title: str, prompt: str, initial: str = "") -> str | None:
+        """Small modal prompt returning the entered label, or None."""
+        dialog = tk.Toplevel(self)
+        dialog.title(title)
+        dialog.configure(bg=MAC["card"])
+        dialog.geometry("380x165")
+        dialog.resizable(False, False)
+        dialog.transient(self)
+
+        tk.Label(dialog, text=prompt, font=MAC["font"] + (12,),
+                 fg=MAC["text"], bg=MAC["card"], anchor="w").pack(
+            fill="x", padx=20, pady=(18, 6))
+        entry_box = tk.Entry(dialog, font=MAC["font"] + (13,),
+                             relief="solid", borderwidth=1)
+        entry_box.pack(fill="x", padx=20, pady=4)
+        entry_box.insert(0, initial)
+        entry_box.select_range(0, "end")
+
+        result = {"label": None}
+
+        def ok():
+            text = entry_box.get().strip()
+            if not text:
+                messagebox.showwarning(title, "Enter a label first.",
+                                       parent=dialog)
+                return
+            result["label"] = text
+            dialog.destroy()
+
+        btn_row = tk.Frame(dialog, bg=MAC["card"])
+        btn_row.pack(fill="x", padx=20, pady=(12, 0))
+        save_btn = tk.Button(btn_row, text="Save", command=ok,
+                             font=MAC["font"] + (11,), bg=MAC["accent"],
+                             fg="white", relief="flat", borderwidth=0,
+                             padx=12, pady=4, cursor="hand2")
+        save_btn.pack(side="right")
+        save_btn.bind("<Enter>", lambda e: save_btn.configure(bg=MAC["accent_hover"]))
+        save_btn.bind("<Leave>", lambda e: save_btn.configure(bg=MAC["accent"]))
+        cancel_btn = tk.Button(btn_row, text="Cancel", command=dialog.destroy,
+                               font=MAC["font"] + (11,), bg=MAC["card"],
+                               fg=MAC["secondary"], relief="flat", borderwidth=0,
+                               padx=12, pady=4, cursor="hand2")
+        cancel_btn.pack(side="right", padx=(0, 6))
+        cancel_btn.bind("<Enter>", lambda e: cancel_btn.configure(bg=MAC["separator"]))
+        cancel_btn.bind("<Leave>", lambda e: cancel_btn.configure(bg=MAC["card"]))
+
+        entry_box.bind("<Return>", lambda e: ok())
+        dialog.bind("<Escape>", lambda e: dialog.destroy())
+        dialog.update_idletasks()
+        try:
+            dialog.grab_set()
+        except tk.TclError:
+            pass
+        entry_box.focus_set()
+        dialog.wait_window()
+        try:
+            self.grab_set()  # nested dialog destroyed: restore modal grab
+        except tk.TclError:
+            pass
+        return result["label"]
+
+    # -- delete ----------------------------------------------------------
+    def _delete_ui(self) -> None:
+        label = self._selected_label()
+        if not label:
+            return
+        if slugify(label) == DEFAULT_DATABASE_LABEL:
+            messagebox.showwarning(
+                "Delete database",
+                "The Default database is protected and cannot be deleted.",
+                parent=self)
+            return
+        s = self.app.database_stats(label)
+        confirmed = messagebox.askyesno(
+            "Delete database",
+            f"Delete database '{label}'?\n\n"
+            f"{s['products']} products and {s['units']} units on hand will be "
+            f"permanently removed.\n\n"
+            f"File: {self.app.registry.path_for(label)}\n\n"
+            "This cannot be undone.",
+            icon="warning", default="no", parent=self)
+        if not confirmed:
+            self.app._log(f"Delete database '{label}' cancelled.")
+            return
+        ok, message = self.app.delete_database(label)
+        self._reload(select=None)
+        if not ok:
+            messagebox.showerror("Delete database", message, parent=self)
 
 
 # ── Main app ─────────────────────────────────────────────────────────
@@ -338,12 +774,19 @@ class ScannerApp:
         self.db_path = self.db.path
         self._results: queue.Queue = queue.Queue()
         self._inflight: dict[str, int] = {}
+        # Single FIFO lookup queue: one worker looks scans up in the order
+        # they were scanned, so rapid scanning / a spotty connection can't
+        # drop a scan or overlap it with the next one.
+        self._lookup_queue: queue.Queue = queue.Queue()
+        self._queued: set[str] = set()
         self._buf: list[str] = []
         self._times: list[float] = []
         self._last_scan = (None, 0.0)
         self._build_ui()
         self.root.bind_all("<Key>", self._on_global_key)
         self.root.after(120, self._poll_results)
+        threading.Thread(target=self._queue_worker, daemon=True,
+                         name="lookup-queue").start()
         self._refresh_db_choices()
         self.refresh_list()
         self._log(f"Ready. Database '{self.label}': {self.db_path}")
@@ -367,7 +810,8 @@ class ScannerApp:
 
         tk.Label(header, text="Barcode Inventory", font=MAC["font"] + (22, "bold"),
                  fg=MAC["text"], bg=MAC["bg"]).pack(side="left")
-        tk.Label(header, text=f"{self.label}", font=MAC["font"] + (13,),
+        self.header_db_var = tk.StringVar(value=self.label)
+        tk.Label(header, textvariable=self.header_db_var, font=MAC["font"] + (13,),
                  fg=MAC["secondary"], bg=MAC["bg"]).pack(side="left", padx=(14, 0))
 
         # Stats badge
@@ -376,6 +820,13 @@ class ScannerApp:
                                font=MAC["font"] + (11,), fg=MAC["secondary"],
                                bg=MAC["sidebar"], padx=10, pady=2)
         stats_badge.pack(side="right")
+
+        # Lookup queue status (shown while scans are waiting for a lookup)
+        self.queue_var = tk.StringVar(value="")
+        self.queue_badge = tk.Label(header, textvariable=self.queue_var,
+                                    font=MAC["font"] + (11,), fg=MAC["orange"],
+                                    bg=MAC["bg"])
+        self.queue_badge.pack(side="right", padx=(0, 12))
 
         # ── Toolbar ──
         toolbar = tk.Frame(root, bg=MAC["bg"])
@@ -396,9 +847,19 @@ class ScannerApp:
                                bg=MAC["card"], fg=MAC["accent"],
                                relief="flat", borderwidth=0,
                                padx=8, pady=2, cursor="hand2")
-        new_db_btn.pack(side="left", padx=(4, 18))
+        new_db_btn.pack(side="left", padx=(4, 4))
         new_db_btn.bind("<Enter>", lambda e: new_db_btn.configure(bg=MAC["separator"]))
         new_db_btn.bind("<Leave>", lambda e: new_db_btn.configure(bg=MAC["card"]))
+
+        edit_db_btn = tk.Button(toolbar, text="Edit databases…",
+                                command=self._edit_databases_ui,
+                                font=MAC["font"] + (11,),
+                                bg=MAC["card"], fg=MAC["text"],
+                                relief="flat", borderwidth=0,
+                                padx=8, pady=2, cursor="hand2")
+        edit_db_btn.pack(side="left", padx=(0, 18))
+        edit_db_btn.bind("<Enter>", lambda e: edit_db_btn.configure(bg=MAC["separator"]))
+        edit_db_btn.bind("<Leave>", lambda e: edit_db_btn.configure(bg=MAC["card"]))
 
         # Action buttons
         actions = [
@@ -574,10 +1035,10 @@ class ScannerApp:
     # Labeled-database switching
     # ------------------------------------------------------------------
     def _refresh_db_choices(self) -> None:
-        labels = self.registry.list_labels()
+        labels = list(self.registry.list_labels())
         if self.label not in labels:
             labels.append(self.label)
-        self.db_combo.configure(values=sorted(set(labels)))
+        self.db_combo.configure(values=labels)
 
     def _switch_db(self, label: str) -> None:
         """Close the current database and open the labeled one."""
@@ -588,12 +1049,20 @@ class ScannerApp:
         old_label = self.label
         self._generation += 1  # invalidate in-flight lookup results
         self._inflight.clear()
+        self._queued.clear()
         self._results.queue.clear()
+        try:  # drop scans still waiting in the lookup queue
+            while True:
+                self._lookup_queue.get_nowait()
+        except queue.Empty:
+            pass
+        self._update_queue_status()
         self.db.close()
         self.db = self.registry.open(new_label)
         self.label = new_label
         self.db_path = self.db.path
         self.db_var.set(self.label)
+        self.header_db_var.set(self.label)
         self._refresh_db_choices()
         self.root.title(f"Barcode Inventory — {self.label}")
         self.search_var.set("")
@@ -655,6 +1124,78 @@ class ScannerApp:
         dialog.wait_window()
         if result["label"]:
             self._switch_db(result["label"])
+
+    def _edit_databases_ui(self) -> None:
+        """Open the Edit databases popup (reorder / rename / delete)."""
+        existing = getattr(self, "_edit_dialog", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.lift()
+                    existing.focus_set()
+                    return
+            except tk.TclError:
+                pass
+        self._edit_dialog = EditDatabasesDialog(self.root, self)
+
+    def database_stats(self, label: str) -> dict:
+        """Stats for a labeled database without switching to it."""
+        if slugify(label) == slugify(self.label):
+            return self.db.stats()
+        db = self.registry.open(label)
+        try:
+            return db.stats()
+        finally:
+            db.close()
+
+    def delete_database(self, label: str) -> tuple[bool, str]:
+        """Delete a labeled database (switching away first if it is open)."""
+        if slugify(label) == slugify(self.label):
+            self._switch_db(DEFAULT_DATABASE_LABEL)
+        ok, message = self.registry.delete(label)
+        self._refresh_db_choices()
+        self._log(message)
+        return ok, message
+
+    def rename_database(self, old_label: str, new_label: str) -> tuple[bool, str]:
+        """Rename a labeled database (reopening it if it is the open one)."""
+        was_current = slugify(old_label) == slugify(self.label)
+        if was_current:
+            self.db.close()  # release the file before renaming it
+        ok, message = self.registry.rename(old_label, new_label)
+        if not ok:
+            if was_current:
+                self.db = self.registry.open(old_label)
+            return False, message
+        if was_current:
+            self._switch_db(new_label)
+        self._refresh_db_choices()
+        self._log(message)
+        return True, message
+
+    def copy_database(self, label: str) -> tuple[bool, str]:
+        """Clone a labeled database to the next free '<label> <n>' name."""
+        ok, message = self.registry.copy(label)
+        self._refresh_db_choices()
+        self._log(message)
+        return ok, message
+
+    def clear_database(self, label: str) -> tuple[bool, int]:
+        """Remove every product entry from a labeled database (keeps the DB)."""
+        if not self.registry.exists(label):
+            return False, 0
+        if slugify(label) == slugify(self.label):
+            removed = self.db.clear_all()
+            self.refresh_list()
+        else:
+            db = self.registry.open(label)
+            try:
+                removed = db.clear_all()
+            finally:
+                db.close()
+        self._log(f"Cleared entries in '{display_label(slugify(label))}' "
+                  f"({removed} products removed).")
+        return True, removed
 
     # ------------------------------------------------------------------
     # Scan handling
@@ -732,36 +1273,73 @@ class ScannerApp:
             self.refresh_list(prefer_code=code)
             return
 
-        if code in self._inflight:
-            self._inflight[code] += 1
-            self._log(f"{code}: lookup already running (x{self._inflight[code]})")
+        # New / previously unknown code: queue the lookup in scan order.
+        self._inflight[code] = self._inflight.get(code, 0) + 1
+        if code in self._queued:
+            self._log(f"{code}: queued for lookup (x{self._inflight[code]} scans "
+                      f"pending, {self._lookup_queue.qsize()} waiting)")
+            self._update_queue_status()
             return
+        self._queued.add(code)
+        self._lookup_queue.put((code, self._generation))
+        self._log(f"{code}: queued for lookup ({self._lookup_queue.qsize()} in queue)")
+        self._update_queue_status()
 
-        self._inflight[code] = 1
-        self._log(f"{code}: looking up product information online...")
-        threading.Thread(
-            target=self._lookup_worker,
-            args=(code, self._generation), daemon=True).start()
+    def _update_queue_status(self) -> None:
+        """Show the lookup queue state in the header (hidden when idle)."""
+        pending = sum(self._inflight.values())
+        if pending:
+            waiting = self._lookup_queue.qsize()
+            self.queue_var.set(
+                f"Lookup queue: {waiting} waiting · {pending} scans pending")
+        else:
+            self.queue_var.set("")
 
-    def _lookup_worker(self, code: str, generation: int = 0) -> None:
+    def _queue_worker(self) -> None:
+        """Single worker thread: look up queued scans strictly in scan order.
+
+        Linear provider fallback happens inside lookup_chain(). If a lookup
+        came back "not found" only because of network errors, it is retried
+        briefly (spotty connections recover); after the retries the scan is
+        saved as unknown so nothing is ever dropped.
+        """
+        while True:
+            item = self._lookup_queue.get()
+            if item is None:
+                return
+            code, generation = item
+            if generation != self._generation:
+                continue
+            info, hits, had_error = self._run_lookup_chain(code)
+            attempts = 1
+            while (info.get("lookup_status") != "found" and had_error
+                   and attempts < 3 and generation == self._generation):
+                attempts += 1
+                time.sleep(0.8 * attempts)
+                info, hits, had_error = self._run_lookup_chain(code)
+            if generation == self._generation:
+                note = ""
+                if had_error and info.get("lookup_status") != "found":
+                    note = "network trouble during lookup"
+                self._results.put((code, info, hits, note, generation))
+
+    @staticmethod
+    def _run_lookup_chain(code: str) -> tuple[dict, list[str], bool]:
         try:
-            info, hits = lookup_and_report(code)
-        except Exception as exc:  # lookup_and_report swallows per-call errors
-            info, hits = {"lookup_status": "not_found"}, []
-            self._results.put((code, info, hits, str(exc), generation))
-            return
-        self._results.put((code, info, hits, "", generation))
+            return lookup_chain(code)
+        except Exception:
+            return {"lookup_status": "not_found"}, [], True
 
     def _poll_results(self) -> None:
         try:
             while True:
-                code, info, hits, err, generation = self._results.get_nowait()
+                code, info, hits, note, generation = self._results.get_nowait()
                 if generation != self._generation:
                     # Database was switched mid-lookup; drop the result
                     # rather than writing it into the wrong database.
-                    self._inflight.pop(code, None)
                     continue
                 delta = self._inflight.pop(code, 1)
+                self._queued.discard(code)
                 rec = self.db.record_scan(code, info, hits, delta)
                 if info.get("lookup_status") == "found":
                     bits = [rec["title"] or "(no title)"]
@@ -771,14 +1349,16 @@ class ScannerApp:
                         bits.append(f"size: {rec['size']}")
                     if rec["category"]:
                         bits.append(f"category: {rec['category']}")
+                    if hits:
+                        bits.append(f"via {hits[0]}")
                     self._log(f"{code}  " + " · ".join(bits) +
                               f"  [qty {rec['quantity_on_hand']}]")
                 else:
-                    self._log(f"{code}: no online match — saved as unknown "
+                    extra = f" ({note})" if note else ""
+                    self._log(f"{code}: no online match{extra} — saved as unknown "
                               f"[qty {rec['quantity_on_hand']}] (re-scan later to retry)")
-                if err:
-                    self._log(f"  lookup note: {err}")
                 self.refresh_list(prefer_code=code)
+                self._update_queue_status()
         except queue.Empty:
             pass
         self.root.after(120, self._poll_results)
@@ -808,19 +1388,23 @@ class ScannerApp:
             self._log(f"{code}: deleted")
             self.refresh_list()
 
+    def _queue_refresh(self, code: str) -> None:
+        """Queue a re-lookup for an existing row (quantity is not changed)."""
+        if code in self._inflight:
+            self._log(f"{code}: lookup already queued or running")
+            return
+        self._inflight[code] = 0  # refresh does not change quantity
+        self._queued.add(code)
+        self._lookup_queue.put((code, self._generation))
+        self._log(f"{code}: queued for refreshing product information...")
+        self._update_queue_status()
+
     def _refresh_selected(self) -> None:
         code = self._selected_code()
         if not code:
             self._log("Select a product row first.")
             return
-        if code in self._inflight:
-            self._log(f"{code}: lookup already running")
-            return
-        self._inflight[code] = 0  # refresh does not change quantity
-        self._log(f"{code}: refreshing product information...")
-        threading.Thread(
-            target=self._lookup_worker,
-            args=(code, self._generation), daemon=True).start()
+        self._queue_refresh(code)
 
     def _show_export_menu(self) -> None:
         """Show an export format picker."""
@@ -874,16 +1458,30 @@ class ScannerApp:
         row = self.db.get(code)
         if not row:
             return
-        DetailPopover(self.root, row, on_refresh=self._refresh_code_async)
+        DetailPopover(self.root, row, on_refresh=self._refresh_code_async,
+                      on_save=self._save_product)
+
+    def _save_product(self, upc: str, fields: dict) -> tuple[bool, object]:
+        """Persist edited fields from the details dialog: (ok, row|error)."""
+        before = self.db.get(upc)
+        if before is None:
+            return False, "This product is no longer in the database."
+        try:
+            row = self.db.update_fields(upc, fields)
+        except ValueError as exc:
+            return False, str(exc)
+        if row is None:
+            return False, "This product is no longer in the database."
+        changed = [key for key in fields if before.get(key) != row.get(key)]
+        if changed:
+            self._log(f"Updated product {upc}: {', '.join(changed)}")
+        else:
+            self._log(f"Saved product {upc} (no changes)")
+        self.refresh_list(prefer_code=upc)
+        return True, row
 
     def _refresh_code_async(self, code: str) -> None:
-        if code in self._inflight:
-            return
-        self._inflight[code] = 0
-        self._log(f"{code}: refreshing product information...")
-        threading.Thread(
-            target=self._lookup_worker,
-            args=(code, self._generation), daemon=True).start()
+        self._queue_refresh(code)
 
 
 def main() -> None:
