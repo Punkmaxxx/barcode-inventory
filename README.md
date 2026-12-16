@@ -185,6 +185,37 @@ Short acronyms (`USA`, `SA/NV`, `P&G`) and deliberate mixed-case names
 straight and a stray ` s` becomes `'s` (`Mark’s` → `Mark's`, `Barbara s` →
 `Barbara's`). Manual edits through the details window are kept as typed.
 
+**Categories are a curated preset list.** The `category` field is chosen from
+a dropdown of **60 general grocery-store categories** (`Baby & Toddler` …
+`Yogurt`, alphabetized). Provider-imported categories are kept only when
+they exactly match a preset — otherwise the category stays blank for you to
+pick from the dropdown (the details dialog refuses non-preset values on
+save). Need a new category? Use **＋ Add category** next to the Search box:
+it amends the shared category list (`databases/categories.json`) which feeds
+every database's dropdown; names are normalized (Title Case, collapsed
+spacing) and duplicates are refused. The existing Chips database was remapped
+to presets — `Chips & Crisps` (106), `Popcorn, Puffs & Pretzels` (38),
+`Cheese` (2), `Crackers` (2), `General Merchandise` (1).
+
+**New items auto-categorize on import.** When a lookup finds a product,
+`infer_category()` resolves a preset category for it in this order:
+1. exact preset name in the provider category (including `>` breadcrumb
+   segments);
+2. keyword rulebook scored over title / provider category / brand — the
+   provider category is *conformed* to the nearest preset (`Corn chips` →
+   `Chips & Crisps`, `Dairy Products > Cheese` → `Cheese`, `Snack Foods >
+   Popcorn` → `Popcorn, Puffs & Pretzels`) and the product name resolves
+   items without a usable category (`Orange Juice` → `Beverages`, `Frozen
+   Blueberries` → `Frozen Fruit`, `Dry Dog Food Chicken` → `Pet Food &
+   Supplies`);
+3. description as a last fallback;
+4. if nothing resolves, the category stays **blank** until you pick one from
+   the dropdown or add a new category from the main screen.
+
+Specifics beat generics (`cheese puffs` before `cheese`, `chips` before
+`salt`, bakery before produce), and OFF's `Food, Beverages & Tobacco …
+Fresh & Frozen Vegetables` taxonomy paths don't trigger false hits.
+
 ### GS1 Verified lookup (GTIN-14 correction, manual assist)
 
 GS1's public **Verified by GS1** search on gs1.org is not a keyless API:

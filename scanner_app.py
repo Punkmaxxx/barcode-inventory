@@ -35,8 +35,9 @@ from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
 import tkinter.font as tkfont
 
-from inventory_db import (ALL_FIELDS, DEFAULT_DATABASE_LABEL,
-                          DatabaseRegistry, InventoryDB, display_label,
+from inventory_db import (ALL_FIELDS, DEFAULT_CATEGORIES,
+                          DEFAULT_DATABASE_LABEL, DatabaseRegistry,
+                          CategoryRegistry, InventoryDB, display_label,
                           gs1_verified_url, is_valid_gtin, lookup_chain,
                           normalize_code, slugify)
 
@@ -206,11 +207,14 @@ class DetailPopover(tk.Toplevel):
 
     PRICE_FIELDS = ("lowest_price", "highest_price")
 
-    def __init__(self, parent, row: dict, on_refresh=None, on_save=None):
+    def __init__(self, parent, row: dict, on_refresh=None, on_save=None,
+                 categories=None):
         super().__init__(parent)
         self.row = dict(row)
         self.on_refresh = on_refresh
         self.on_save = on_save
+        self.categories = list(categories) if categories else \
+            list(DEFAULT_CATEGORIES)
         self.title(f"{row['upc']} — Product Details")
         self.configure(bg=MAC["card"])
         self.resizable(True, True)
@@ -271,6 +275,16 @@ class DetailPopover(tk.Toplevel):
             self.vars[key] = var
             return entry
 
+        def make_combo(parent_frame, key, initial, values):
+            var = tk.StringVar(value=initial)
+            combo = ttk.Combobox(parent_frame, textvariable=var,
+                                 values=list(values), state="readonly",
+                                 width=28, height=18,
+                                 font=MAC["font"] + (11,))
+            combo.bind("<Key>", clear_status)
+            self.vars[key] = var
+            return combo
+
         def make_text(parent_frame, key, initial, height, mono=False):
             widget = tk.Text(parent_frame, height=height, wrap="word",
                              font=((font_family("mono"), 10) if mono
@@ -296,7 +310,11 @@ class DetailPopover(tk.Toplevel):
                     padx=(0, 4) if idx == 0 else (10, 4), pady=3)
                 initial = (price_value(key) if key in self.PRICE_FIELDS
                            else text_value(key))
-                make_entry(form, key, initial).grid(
+                if key == "category":
+                    widget = make_combo(form, key, initial, self.categories)
+                else:
+                    widget = make_entry(form, key, initial)
+                widget.grid(
                     row=grid_row, column=ecol, sticky="ew", pady=3,
                     padx=(0, 0) if (idx == 1 or not right) else (0, 4))
             grid_row += 1
@@ -790,6 +808,7 @@ class ScannerApp:
                  label=None):
         self.root = root
         self.registry = registry or DatabaseRegistry()
+        self.category_reg = CategoryRegistry(base_dir=self.registry.base_dir)
         self._generation = 0  # bumped on database switch; guards lookups
         if db_path is not None:
             self.db = self.registry.open_path(db_path)
@@ -964,6 +983,17 @@ class ScannerApp:
                  text="(UPC, product, brand, category)",
                  font=MAC["font"] + (10,), fg=MAC["tertiary"],
                  bg=MAC["bg"]).pack(side="left", padx=(6, 0))
+        add_cat_btn = tk.Button(search_row, text="＋ Add category",
+                                command=self._add_category_ui,
+                                font=MAC["font"] + (11,),
+                                bg=MAC["card"], fg=MAC["accent"],
+                                relief="flat", borderwidth=0,
+                                padx=10, pady=2, cursor="hand2")
+        add_cat_btn.pack(side="right")
+        add_cat_btn.bind("<Enter>", lambda e: add_cat_btn.configure(
+            bg=MAC["separator"]))
+        add_cat_btn.bind("<Leave>", lambda e: add_cat_btn.configure(
+            bg=MAC["card"]))
 
         # ── Product table ──
         table_frame = tk.Frame(root, bg=MAC["bg"])
@@ -1127,6 +1157,69 @@ class ScannerApp:
 
     def _on_db_select(self, event=None) -> None:
         self._switch_db(self.db_var.get())
+
+    def _add_category_ui(self) -> None:
+        """Small dialog from the main screen: add a new category preset."""
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Add category")
+        dialog.configure(bg=MAC["card"])
+        dialog.geometry("460x210")
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+
+        tk.Label(dialog,
+                 text="New product category (added to the shared dropdown):",
+                 font=MAC["font"] + (12,), fg=MAC["text"],
+                 bg=MAC["card"], anchor="w").pack(fill="x", padx=20,
+                                                  pady=(20, 6))
+        entry_box = tk.Entry(dialog, font=MAC["font"] + (13,),
+                             relief="solid", borderwidth=1)
+        entry_box.pack(fill="x", padx=20, pady=4)
+
+        err_var = tk.StringVar(value="")
+        tk.Label(dialog, textvariable=err_var, font=MAC["font"] + (10,),
+                 fg=MAC["orange"], bg=MAC["card"], anchor="w").pack(
+            fill="x", padx=20, pady=(2, 0))
+
+        added: dict = {"name": None}
+
+        def submit():
+            ok, msg = self.category_reg.add(entry_box.get())
+            if not ok:
+                err_var.set(msg)
+                return
+            added["name"] = msg
+            dialog.destroy()
+
+        btn_row = tk.Frame(dialog, bg=MAC["card"])
+        btn_row.pack(fill="x", padx=20, pady=(6, 0))
+        add_btn = tk.Button(btn_row, text="Add category", command=submit,
+                            font=MAC["font"] + (11,),
+                            bg=MAC["accent"], fg="white",
+                            relief="flat", borderwidth=0,
+                            padx=12, pady=4, cursor="hand2")
+        add_btn.pack(side="right")
+        add_btn.bind("<Enter>", lambda e: add_btn.configure(
+            bg=MAC["accent_hover"]))
+        add_btn.bind("<Leave>", lambda e: add_btn.configure(bg=MAC["accent"]))
+        cancel_btn = tk.Button(btn_row, text="Cancel",
+                               command=dialog.destroy,
+                               font=MAC["font"] + (11,),
+                               bg=MAC["card"], fg=MAC["secondary"],
+                               relief="flat", borderwidth=0,
+                               padx=12, pady=4, cursor="hand2")
+        cancel_btn.pack(side="right", padx=(0, 6))
+        cancel_btn.bind("<Enter>", lambda e: cancel_btn.configure(
+            bg=MAC["separator"]))
+        cancel_btn.bind("<Leave>", lambda e: cancel_btn.configure(
+            bg=MAC["card"]))
+
+        entry_box.bind("<Return>", lambda e: submit())
+        entry_box.focus_set()
+        dialog.wait_window()
+        if added["name"]:
+            self._log(f"Added category '{added['name']}' to the category "
+                      f"dropdown")
 
     def _new_database_ui(self) -> None:
         dialog = tk.Toplevel(self.root)
@@ -1515,13 +1608,17 @@ class ScannerApp:
         if not row:
             return
         DetailPopover(self.root, row, on_refresh=self._refresh_code_async,
-                      on_save=self._save_product)
+                      on_save=self._save_product,
+                      categories=self.category_reg.list_categories())
 
     def _save_product(self, upc: str, fields: dict) -> tuple[bool, object]:
         """Persist edited fields from the details dialog: (ok, row|error)."""
         before = self.db.get(upc)
         if before is None:
             return False, "This product is no longer in the database."
+        category = fields.get("category", "")
+        if category and category not in self.category_reg.list_categories():
+            return False, "Choose a category from the preset list."
         try:
             row = self.db.update_fields(upc, fields)
         except ValueError as exc:

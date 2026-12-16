@@ -272,6 +272,394 @@ def normalize_brand(value: str) -> str:
 
 
 # --------------------------------------------------------------------------
+# Grocery categories (preset list shared by all labeled databases)
+# --------------------------------------------------------------------------
+
+DEFAULT_CATEGORIES = [
+    "Baby & Toddler",
+    "Bakery & Bread",
+    "Baking Supplies",
+    "Beer, Wine & Spirits",
+    "Beverages",
+    "Breakfast & Cereal",
+    "Broth & Stock",
+    "Candy",
+    "Canned Goods",
+    "Cheese",
+    "Chips & Crisps",
+    "Chocolate",
+    "Coffee",
+    "Condiments",
+    "Cookies",
+    "Crackers",
+    "Dips",
+    "Dried Fruit & Trail Mix",
+    "Floral & Plants",
+    "Frozen Appetizers & Snacks",
+    "Frozen Breakfast",
+    "Frozen Fruit",
+    "Frozen Meals",
+    "Frozen Meat & Seafood",
+    "Frozen Pizza",
+    "Frozen Vegetables",
+    "General Merchandise",
+    "Health & Wellness",
+    "Household Cleaning",
+    "Household Essentials",
+    "Housewares & Kitchen",
+    "Ice Cream & Frozen Desserts",
+    "International Foods",
+    "Jams & Preserves",
+    "Laundry Care",
+    "Meat",
+    "Milk",
+    "Nut Butters",
+    "Nuts & Seeds",
+    "Oils & Vinegars",
+    "Other Dairy",
+    "Packaged Meals",
+    "Pasta & Noodles",
+    "Personal Care",
+    "Pet Food & Supplies",
+    "Popcorn, Puffs & Pretzels",
+    "Poultry",
+    "Produce",
+    "Rice & Grains",
+    "Salad Dressings",
+    "Salsa",
+    "Sauces & Marinades",
+    "Seasonal & Party",
+    "Seasonings & Spices",
+    "Side Dishes",
+    "Snack Bars & Fruit Snacks",
+    "Soup",
+    "Sweet Spreads",
+    "Tea",
+    "Yogurt",
+]
+
+
+def normalize_category_label(value: str) -> str:
+    """House style for category names: trimmed/collapsed + Title Case."""
+    s = re.sub(r"\s+", " ", (value or "").replace("\u00a0", " ")).strip()
+    return normalize_brand(s)
+
+
+def resolve_preset_category(raw, categories=None) -> str:
+    """Return the preset category matching raw text (case-insensitive),
+    or "" when it isn't one of the presets. Used to filter categories
+    imported by online providers."""
+    if not raw:
+        return ""
+    pool = categories if categories is not None else DEFAULT_CATEGORIES
+    key = re.sub(r"\s+", " ", str(raw).replace("_", " ")).strip().lower()
+    for cat in pool:
+        if cat.lower() == key:
+            return cat
+    return ""
+
+
+# Ordered keyword rulebook for inferring a preset category from product
+# text. First match wins: earlier rules are more specific/product-noun-like
+# ("cheese puffs" before "cheese", "chips" before "salt", "bakery" before
+# "produce").
+_RULES = [
+    # 1-9: non-food & household (specific patterns, evaluated early) ---------
+    (r"power (?:adapter|cord|supply)|dc-in|connector|charger|\bcables?\b|"
+     r"headphones?|earbuds?|\belectronics\b|\btoys?\b|magazines?|stationery|"
+     r"notebooks?|\bpencils?\b|school supplies|gift cards?",
+     "General Merchandise"),
+    (r"paper towels?|toilet paper|toilet tissue|bath tissue|trash bags?|"
+     r"garbage bags?|\bfoil\b|plastic wrap|cling wrap|\bbatteries\b|"
+     r"light bulbs?|paper plates?|napkins?|storage bags?|zip ?loc",
+     "Household Essentials"),
+    (r"laundry|fabric softener|dryer sheets?|stain remover|\bdetergents?\b",
+     "Laundry Care"),
+    (r"cleaner|cleaning|disinfectant|bleach|dish soap|dishwasher|sponges?|"
+     r"\bmop\b|broom|air freshener|freshener|\bwipes?\b",
+     "Household Cleaning"),
+    (r"\bvitamins?\b|\bsupplements?\b|probiotic|melatonin|\bmedicines?\b|"
+     r"pain reliever|ibuprofen|acetaminophen|aspirin|\bcough\b|allergy|"
+     r"antacid|first aid|bandages?|band-aids?|thermometer|\botc\b",
+     "Health & Wellness"),
+    (r"\b(?:baby|infant|toddler|newborn)\b.*\b(?:food|formula|diapers?|"
+     r"wipes?|lotion|shampoo|wash|care|snacks?|cereal|puree|bottle|sippy)\b|"
+     r"diapers?|baby wipes|pacifier|sippy|nappies|\bformula\b",
+     "Baby & Toddler"),
+    (r"(?:\b(?:dog|cat|puppy|kitten)\b.*\b(?:food|treats?|chow|biscuits?|"
+     r"chews?|litter)\b)|pet food|\bpets?\b|bird seed|puppy pads?|"
+     r"dog food|cat food|cat litter|dog treats?|cat treats?",
+     "Pet Food & Supplies"),
+    (r"shampoo|conditioner|\bsoaps?\b|body wash|deodorant|toothpaste|"
+     r"toothbrush|mouthwash|\boral\b|razors?|shaving|\bshave\b|lotion|"
+     r"sunscreen|feminine|tampons?|sanitary pads?|hand sanitizer|sanitizer|"
+     r"toiletries|personal care", "Personal Care"),
+    (r"makeup|lipstick|mascara|foundation\b|skincare|skin care|moisturizer|"
+     r"serum\b|eyeliner|nail polish|perfume|cologne|cosmetics?",
+     "Cosmetics & Skincare"),
+    # 10-17: frozen & ice cream ----------------------------------------------
+    (r"ice cream|frozen yogurt|sorbet|gelato|popsicles?|frozen .*\b"
+     r"(?:desserts?|pies?|novelt\w*)\b", "Ice Cream & Frozen Desserts"),
+    (r"(?<!fresh & )(?<!fresh and )\bfrozen\b.*\bpizza\b", "Frozen Pizza"),
+    (r"(?<!fresh & )(?<!fresh and )\bfrozen\b.*\b(?:appetizers?|snacks?|rolls?|spring rolls?|"
+     r"egg rolls?|potstickers?|dumplings?|mozzarella sticks?|taquitos?|"
+     r"nuggets?)\b", "Frozen Appetizers & Snacks"),
+    (r"(?<!fresh & )(?<!fresh and )\bfrozen\b.*\b(?:breakfast|waffles?|pancakes?)\b", "Frozen Breakfast"),
+    (r"(?<!fresh & )(?<!fresh and )\bfrozen\b.*\b(?:fruit|berries|berry|blueberr\w*|strawberr\w*|"
+     r"raspberr\w*|mango|peaches?|pineapple|cherries|smoothie)\b",
+     "Frozen Fruit"),
+    (r"(?<!fresh & )(?<!fresh and )\bfrozen\b.*\b(?:vegetables?|\bveg\b|fries?|potato(?:es)?|\bcorn\b|"
+     r"peas|broccoli|spinach|green beans|carrots|cauliflower|stir[- ]?fry|"
+     r"florets|medley|blend|lentil)\b", "Frozen Vegetables"),
+    (r"(?<!fresh & )(?<!fresh and )\bfrozen\b.*\b(?:chicken|fish|shrimp|meat|seafood|beef|pork|turkey|"
+     r"salmon|tenders?|patties|poultry|sausage)\b", "Frozen Meat & Seafood"),
+    (r"(?<!fresh & )(?<!fresh and )\bfrozen\b.*\b(?:meals?|dinners?|entrees?|bowls?|burritos?)\b",
+     "Frozen Meals"),
+    # 18-26: snacks -------------------------------------------------------------
+    (r"popcorners|popcorn|kettle corn|popped corn",
+     "Popcorn, Puffs & Pretzels"),
+    (r"cheese puffs?|cheese balls?|chickpea puffs?|\bpuffs?\b(?!\s*pastry)",
+     "Popcorn, Puffs & Pretzels"),
+    (r"snack bars?|granola bars?|protein bars?|energy bars?|fruit snacks?|"
+     r"applesauce pouches?|fruit pouches?|fruit leather",
+     "Snack Bars & Fruit Snacks"),
+    (r"\bcookies?\b|\bwafers?\b", "Cookies"),
+    (r"chocolate chips?|baking chips?", "Baking Supplies"),
+    (r"\bchips?\b|(?<!pretzel )\bcrisps?\b|veggie straws?|\btostones?\b|"
+     r"\btotopos\b|tortilla chips?|pita chips?|bagel chips?|pork rinds?|"
+     r"chicharr\w*|plantain (?:chips?|crisps?)|corn chips?|sed[oa]?y",
+     "Chips & Crisps"),
+    (r"hummus|guacamole|\bdips?\b|queso\b|tzatziki", "Dips"),
+    (r"\bpretzels?\b", "Popcorn, Puffs & Pretzels"),
+    (r"\bcrackers?\b|crispbread|graham crackers?", "Crackers"),
+    # 27-30: packaged meals / soups / broths / bakery specifics ---------------
+    (r"macaroni (?:and|&) cheese|mac ?(?:&|and) ?cheese|hamburger helper|"
+     r"tuna helper|instant noodles?|\bramen\b|meal kits?", "Packaged Meals"),
+    (r"\bsoups?\b|\bbisque\b|\bchowder\b", "Soup"),
+    (r"\bbroths?\b|\bstocks?\b|\bbouillon\b|consomm[eé]", "Broth & Stock"),
+    (r"cinnamon rolls?|cinnamon buns?|flour tortillas?|corn tortillas?|"
+     r"wheat tortillas?", "Bakery & Bread"),
+    # 31-36: condiments, sauces, oils, seasonings ------------------------------
+    (r"\bketchup\b|\bmustard\b|\bmayonnaise\b|\bmayo\b|\brelish\b|"
+     r"horseradish|tartar sauce", "Condiments"),
+    (r"\bsalsa\b|\bpicante\b|pico de gallo", "Salsa"),
+    (r"\bsauce\b|\bmarinades?\b|teriyaki|sriracha|\bbbq\b|\bbarbecue\b|"
+     r"\bpesto\b|\bgravy\b", "Sauces & Marinades"),
+    (r"olive oil|avocado oil|coconut oil|canola oil|vegetable oil|sesame oil|"
+     r"peanut oil|cooking spray|oil spray|\bvinegar\b|balsamic",
+     "Oils & Vinegars"),
+    (r"\bdressings?\b|vinaigrette", "Salad Dressings"),
+    (r"\bspices?\b|\bseasonings?\b|\bsalt\b|(?<!dr )(?<!dr\. )\bpepper\b|"
+     r"\bcumin\b|paprika|\bcinnamon\b|nutmeg|oregano|\brush\b|"
+     r"garlic powder|onion powder|chili powder|everything bagel",
+     "Seasonings & Spices"),
+    # 37-39: spreads -------------------------------------------------------------
+    (r"peanut butter|almond butter|cashew butter|nut butter|nut spread|"
+     r"sunflower butter", "Nut Butters"),
+    (r"apple butter|fruit butter|fruit spread", "Jams & Preserves"),
+    (r"nutella|chocolate spread|marshmallow (?:fluff|cream|spread)|"
+     r"sweet spread|caramel spread|hot fudge", "Sweet Spreads"),
+    # 40-44: dairy & eggs ---------------------------------------------------------
+    (r"cream cheese", "Cheese"),
+    (r"\bcheddar\b|mozzarella|parmesan|\bfeta\b|provolone|swiss cheese|"
+     r"pepper jack|colby|ricotta|\bbrie\b|gouda|\bcheese\b", "Cheese"),
+    (r"cottage cheese|sour cream|whipped cream|half ?(?:&|and) ?half|"
+     r"buttermilk|\beggs?\b|egg whites?", "Other Dairy"),
+    (r"\bmilk\b|oat milk|almond milk|soy milk|creamers?\b|"
+     r"\bcream\b(?! cheese)", "Milk"),
+    (r"\byogurt\b|\byoghurt\b|\bkefir\b", "Yogurt"),
+    # 45-46: breakfast & baking ---------------------------------------------------
+    (r"\bcereals?\b|oatmeal|muesli|\bgranola\b|\boats?\b|"
+     r"pancake(?:s| mix)?|waffle mix|\bsyrups?\b|\bbreakfast\b",
+     "Breakfast & Cereal"),
+    (r"\bflour\b|\bsugars?\b(?![- ]?free)|baking (?:soda|powder|mix|supplies)|"
+     r"\byeast\b|frosting|icing\b|sprinkles|brownie mix|muffin mix|"
+     r"cake mix|cookie mix|\bextracts?\b|vanilla extract|cornstarch|"
+     r"sweetener", "Baking Supplies"),
+    # 47-49: meat, seafood, poultry -----------------------------------------------
+    (r"\btuna\b|\bsalmon\b|\bshrimp\b|\bprawns?\b|\bfish\b|\bcrab\b|"
+     r"\blobster\b|\boysters?\b|\bclams?\b|\bmussels?\b|\bscallops?\b|"
+     r"tilapia|\bcod\b|\bsardines?\b|anchov\w*|calamari|\bsquid\b",
+     "Seafood"),
+    (r"\bchicken\b|\bturkey\b|\bduck\b|\bpoultry\b", "Poultry"),
+    (r"\bbeef\b|\bpork\b|\blamb\b|\bveal\b|\bsteak\b|\bsausage\b|"
+     r"\bbacon\b|\bham\b|\bmeatballs?\b|hot dogs?|\bjerky\b", "Meat"),
+    # 50: jams & preserves ----------------------------------------------------------
+    (r"\bjam\b|\bjelly\b|preserves?|marmalade|\bhoney\b", "Jams & Preserves"),
+    # 51-55: beverages ----------------------------------------------------------------
+    (r"root beer|ginger ale|apple cider|sparkling cider", "Beverages"),
+    (r"\bbeer\b|\bale\b|\blager\b|\bstout\b|\bipa\b|\bcider\b|"
+     r"\bwine\b|\bwhisk(?:e)?y\b|\bvodka\b|\btequila\b|\brum\b|\bgin\b|"
+     r"\bliquor\b|\bspirits\b|\bbourbon\b|champagne|prosecco|\bseltzer\b",
+     "Beer, Wine & Spirits"),
+    (r"\bcoffee\b|espresso|cold brew|k-?cups?|coffee pods?|cappuccino|"
+     r"\blatte\b", "Coffee"),
+    (r"\btea\b|\bchai\b|matcha|herbal tea|iced tea", "Tea"),
+    (r"\bjuice\b|lemonade|\bades?\b|sports? drinks?|energy drinks?|\bsoda\b|"
+     r"\bcola\b|soft drinks?|\bwater\b(?! chestnut)|sparkling water|"
+     r"coconut water|drink mix|kool-?aid|gatorade|powerade|electrolyte|"
+     r"smoothie", "Beverages"),
+    # 56: bakery ------------------------------------------------------------------------
+    (r"\bbread\b|\bbagels?\b|\bbaguettes?\b|\brolls?\b|\bbuns?\b|"
+     r"croissants?|\bmuffins?\b|\bdonuts?\b|\btortillas?\b|pita bread|"
+     r"flatbread|\bbakery\b|\bcakes?\b|\bcupcakes?\b|\bpies?\b|"
+     r"\bpastr(?:y|ies)\b|puff pastry", "Bakery & Bread"),
+    # 57-58: chocolate & candy ------------------------------------------------------------
+    (r"\bchocolate\b|\bcocoa\b|\btruffles?\b|\bfudge\b", "Chocolate"),
+    (r"\bcand(?:y|ies)\b|\bgummies\b|\bgummy\b|\bgum\b|\bmints?\b|"
+     r"lollipops?|licorice|skittles|starburst|sour patch|jelly beans|"
+     r"marshmallows?", "Candy"),
+    # 59: canned goods ----------------------------------------------------------------------
+    (r"\bcanned\b|\bjarred\b|\bpickles?\b|\bolives\b|sauerkraut|"
+     r"\bchickpeas?\b|garbanzo", "Canned Goods"),
+    # 60: produce ---------------------------------------------------------------------------
+    (r"\bproduce\b|fresh (?:fruit|vegetables?|herbs?)|lettuce|romaine|"
+     r"\bspinach\b|\bkale\b|arugula|\btomato(?:es)?\b|\bonions?\b|"
+     r"bell peppers?|\bpotato(?:es)?\b|\bcarrots?\b|\bbroccoli\b|"
+     r"cauliflower|cucumbers?|\bbananas?\b|\bapples?\b|\boranges?\b|"
+     r"\bgrapes?\b|\bberries\b|strawberr\w*|blueberr\w*|raspberr\w*|"
+     r"avocado(?:es)?|salad (?:kit|blend|greens)|cilantro|\bparsley\b|"
+     r"\bbasil\b|\bmushrooms?\b|cabbage|\bcelery\b|\blemons?\b|"
+     r"\blimes?\b|\bpears?\b|\bpeaches?\b|\bplums?\b|mango(?:es)?|"
+     r"melon|watermelon|pineapple|\bkiwi\b|zucchini|\bsquash\b|"
+     r"green beans|eggplant|sweet corn", "Produce"),
+    # 61-62: pasta & grains ------------------------------------------------------------------
+    (r"\bpasta\b|spaghetti|macaroni|penne|fettuccine|linguine|rigatoni|"
+     r"lasagna|orzo|egg noodles?|\bnoodles?\b|udon|soba", "Pasta & Noodles"),
+    (r"\brice\b|\bquinoa\b|couscous|\bbarley\b|bulgur|\blentils?\b|"
+     r"dry beans?|dried beans?|\bgrains?\b|\bbeans\b", "Rice & Grains"),
+    # 63: international ------------------------------------------------------------------------
+    (r"international|\bmexican\b|\blatin[ao]?\b|\bspanish\b|\basian\b|"
+     r"\bchinese\b|\bjapanese\b|\bkorean\b|\bthai\b|vietnamese|"
+     r"\bindian\b|\bitalian\b|mediterranean|\bgreek\b|middle eastern|"
+     r"\bkosher\b|\bhalal\b|\bmiso\b|\btamari\b", "International Foods"),
+    # 64-66: remaining non-food ------------------------------------------------------------------
+    (r"cookware|bakeware|utensils?|dishware|\bplates?\b|\bbowls?\b|\bmugs?\b|"
+     r"kitchen gadgets?|kitchen towels?|storage containers?|cutting board|"
+     r"tupperware", "Housewares & Kitchen"),
+    (r"floral|bouquet|\bflowers?\b|\broses?\b|tulips?|potted|live plant|"
+     r"garden supplies|gardening|planter", "Floral & Plants"),
+    (r"seasonal|holiday|christmas|halloween|\beaster\b|valentine|thanksgiving|"
+     r"party supplies|party decorations|party favors|balloons?|gift wrap|"
+     r"wrapping paper|greeting card|costume", "Seasonal & Party"),
+]
+_CATEGORY_RULE_RES = [(re.compile(pat, re.I), cat, idx)
+                      for idx, (pat, cat) in enumerate(_RULES)]
+
+
+def infer_category(raw_category="", title="", brand="", description="",
+                   categories=None) -> str:
+    """Auto-assign a preset category to an imported product.
+
+    Order of resolution:
+      1. Raw provider category that *is* a preset name (exact,
+         case-insensitive, also per ">" breadcrumb segment).
+      2. Rulebook over the title, provider category and brand name: the
+         match from the earliest (most specific) rule wins (title beats
+         category beats brand on ties). E.g. title "Wavy Sea Salt" +
+         category "Wavy potato crisps" -> Chips & Crisps; title "WHITE
+         CORN TORTILLA CHIPS" beats a bogus "Pretzels" category.
+      3. Rulebook on the description, only if nothing resolved yet.
+      4. "" — no confident match, left blank for a manual pick.
+    Only presets from ``categories`` (default DEFAULT_CATEGORIES) are
+    returned.
+    """
+    pool = list(categories) if categories else list(DEFAULT_CATEGORIES)
+    pool_keys = {c.lower(): c for c in pool}
+
+    def keyword_hit(text: str):
+        text = re.sub(r"\s+", " ", str(text or "")).strip().lower()
+        if not text:
+            return None
+        for rx, cat, idx in _CATEGORY_RULE_RES:
+            if cat.lower() in pool_keys and rx.search(text):
+                return pool_keys[cat.lower()], idx
+        return None
+
+    raw = re.sub(r"\s+", " ", str(raw_category or "")).replace("_", " ").strip()
+    if raw:
+        keys = [raw.lower()] + [seg.strip().lower()
+                                for seg in raw.split(">")]
+        for key in keys:
+            if key in pool_keys:
+                return pool_keys[key]
+        resolved = resolve_preset_category(raw, pool)
+        if resolved:
+            return resolved
+    candidates = []
+    for priority, text in enumerate((title, raw, brand)):
+        hit = keyword_hit(text)
+        if hit:
+            candidates.append((hit[1], priority, hit[0]))
+    if candidates:
+        # lower rule index = more specific product-type match;
+        # on equal rule index prefer title, then category, then brand
+        return min(candidates)[2]
+    desc_hit = keyword_hit(description)
+    if desc_hit:
+        return desc_hit[0]
+    return ""
+
+
+class CategoryRegistry:
+    """Persistent shared list of allowed product categories.
+
+    Starts from DEFAULT_CATEGORIES; user-added categories live in
+    ``<base_dir>/categories.json`` next to the labeled *.db files. The list
+    is always returned alphabetically (case-insensitive).
+    """
+
+    def __init__(self, base_dir=None):
+        if base_dir is None:
+            base_dir = Path(__file__).resolve().parent / DATABASES_DIRNAME
+        self.base_dir = Path(base_dir)
+        self.path = self.base_dir / "categories.json"
+
+    def _load(self):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return None
+        if isinstance(data, dict):
+            data = data.get("categories")
+        if not isinstance(data, list):
+            return None
+        out = []
+        for item in data:
+            if isinstance(item, str) and item.strip():
+                out.append(re.sub(r"\s+", " ", item).strip())
+        return out or None
+
+    def list_categories(self) -> list[str]:
+        saved = self._load()
+        cats = list(saved) if saved else list(DEFAULT_CATEGORIES)
+        seen = {c.lower() for c in cats}
+        for cat in DEFAULT_CATEGORIES:
+            if cat.lower() not in seen:
+                cats.append(cat)
+                seen.add(cat.lower())
+        return sorted(cats, key=str.lower)
+
+    def add(self, name: str) -> tuple[bool, str]:
+        """Add a new category to the shared preset list.
+
+        Returns (ok, label_or_error). The label is normalized (spacing +
+        Title Case) and duplicates are refused case-insensitively.
+        """
+        label = normalize_category_label(name)
+        if not label:
+            return False, "Enter a category name."
+        existing = self.list_categories()
+        if any(c.lower() == label.lower() for c in existing):
+            return False, f"'{label}' is already a category."
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        cats = sorted(existing + [label], key=str.lower)
+        self.path.write_text(json.dumps(cats, indent=1, ensure_ascii=False),
+                             encoding="utf-8")
+        return True, label
+
+
+# --------------------------------------------------------------------------
 # Online lookup
 # --------------------------------------------------------------------------
 
@@ -487,6 +875,13 @@ def lookup_chain(code: str) -> tuple[dict, list[str], bool]:
             # Imported brand names share one spacing/capitalization style.
             if info.get("brand"):
                 info["brand"] = normalize_brand(str(info["brand"]))
+            # Conform/assign a preset grocery category (or leave blank when
+            # nothing resolves — the user picks one from the dropdown).
+            info["category"] = infer_category(
+                raw_category=info.get("category") or "",
+                title=info.get("title") or "",
+                brand=info.get("brand") or "",
+                description=info.get("description") or "")
             info["lookup_status"] = "found"
             return info, [name], had_error
     return {"lookup_status": "not_found"}, hits, had_error

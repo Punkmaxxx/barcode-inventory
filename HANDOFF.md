@@ -18,7 +18,32 @@
 ## Current state (handoff snapshot)
 
 - Working tree clean on `main`; README/HANDOFF updated.
-- `python3 -m unittest test_inventory`: **66/66 tests pass**.
+- `python3 -m unittest test_inventory`: **75/75 tests pass**.
+- **Category inference on import** (2026-12-15) — `infer_category(raw_category,
+  title, brand, description)` in inventory_db.py: exact preset match on the
+  raw provider category (incl. per ">" segment) → rulebook scored across
+  title / raw category / brand (lowest rule index wins; title > category >
+  brand on ties) → description fallback → "" when nothing confident.
+  `lookup_chain` now sets `info["category"] = infer_category(...)` on every
+  hit. ~60 ordered keyword rules (`_RULES` / `_CATEGORY_RULE_RES`); false
+  hits guarded: "beverages" removed (OFF breadcrumbs "Food, Beverages &
+  Tobacco"), frozen rules exclude `(?<!fresh & )(?<!fresh and )` before
+  `frozen`, `(?<!pretzel )` before `crisps`, `(?<!dr )(?<!dr\. )` before
+  `pepper`, `puffs?` excludes "pastry". Back-tested on pre-remap Chips
+  backup: 143/149 reproduce the hand-assigned presets (6 ambiguous/misfiled
+  rows differ).
+- **Preset category dropdown** (2026-12-15) — `DEFAULT_CATEGORIES` (60
+  alphabetized grocery categories) + `CategoryRegistry` (defaults merged
+  with `databases/categories.json` extras; `add()` normalizes label via
+  `normalize_category_label` and refuses duplicates case-insensitively) in
+  inventory_db.py. Details form `category` field is a readonly
+  ttk.Combobox (30 chars wide, 18 rows); `_add_category_ui` (search-row
+  "＋ Add category") adds a preset; `_save_product` rejects non-preset
+  categories; `lookup_chain` filters imported categories via
+  `resolve_preset_category` (kept only on exact preset match, else "").
+  Chips DB remapped 149 rows -> Chips & Crisps 106, Popcorn, Puffs &
+  Pretzels 38, Cheese 2, Crackers 2, General Merchandise 1 (backup
+  databases/backups/chips-cats-*.db).
 - **Brand normalization** (2026-12-15) — `normalize_brand(value)` in
   inventory_db.py runs on imported `brand` inside `lookup_chain()` (never on
   manual edits). Rules: collapse/trim whitespace + NBSP; curly → straight
@@ -188,6 +213,27 @@ python3 -m unittest test_inventory -v                # tests
   `updated_at`. The details dialog (`DetailPopover`) collects values from
   its entries/text areas (`vars` / `text_widgets`), validates, and calls
   `on_save(upc, fields) -> (ok, row_or_error)`.
+- Categories: `DEFAULT_CATEGORIES` (60) + `CategoryRegistry` store user
+  additions in `<databases>/categories.json`; `list_categories()` always
+  merges defaults and returns alphabetical; `add()` normalizes with
+  `normalize_category_label` and refuses case-insensitive duplicates.
+  `infer_category()` assigns/conforms categories on lookup import: exact
+  raw preset (incl. ">" segments), then keyword rulebook scored over
+  title/raw category/brand by rule index (title > raw > brand tie-break),
+  then description, else "". Rulebook pitfalls: OFF breadcrumbs start with
+  "Food, Beverages & Tobacco" (never match bare "beverages"); OFF paths say
+  "Fresh & Frozen Vegetables" (guard frozen rules with `(?<!fresh & )`);
+  "Pretzel Crisps" is a pretzel not chips (`(?<!pretzel )` before crisps);
+  "Dr Pepper" is not pepper; order product nouns before flavor words
+  (chips before salt/olive oil; cheese puffs before cheese; bakery before
+  produce; proteins before jams for "honey ham"). Back-test rule changes
+  against the pre-remap Chips backup categories. GUI: details `category`
+  is a readonly ttk.Combobox; test it with
+  `"readonly" in str(combobox.cget("state"))` (cget returns a Tcl index
+  object, not the string). Main-screen "＋ Add category" opens a
+  `wait_window` dialog — drive it with `root.after` polling for the
+  Toplevel by title. `_save_product` refuses categories not in the
+  registry list.
 - Brand normalization: `normalize_brand()` applies to imported `brand` in
   `lookup_chain()` only (manual edits stay verbatim, like unit conversion).
   Do NOT blindly `.title()`: preserve short acronyms (USA, SA/NV, P&G,

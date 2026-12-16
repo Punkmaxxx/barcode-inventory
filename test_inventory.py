@@ -790,5 +790,188 @@ class TestBrandNormalization(unittest.TestCase):
         self.assertEqual(info["brand"], "Kettle Brand")
 
 
+class TestCategories(unittest.TestCase):
+    """Preset grocery categories + persistent CategoryRegistry."""
+
+    def test_default_list_is_60_alphabetical_and_unique(self):
+        cats = list(inventory_db.DEFAULT_CATEGORIES)
+        self.assertEqual(len(cats), 60)
+        self.assertEqual(cats, sorted(cats, key=str.lower))
+        self.assertEqual(len({c.lower() for c in cats}), 60)
+        for name in ("Baby & Toddler", "Chips & Crisps",
+                     "Popcorn, Puffs & Pretzels", "Other Dairy",
+                     "General Merchandise", "Yogurt"):
+            self.assertIn(name, cats)
+        for gone in ("Dairy & Eggs", "Auto & Hardware", "Electronics",
+                     "Deli & Prepared Foods", "Spreads, Jams & Nut Butters",
+                     "Snacks & Chips"):
+            self.assertNotIn(gone, cats)
+
+    def test_registry_defaults_and_add_persists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = inventory_db.CategoryRegistry(base_dir=tmp)
+            self.assertEqual(reg.list_categories(),
+                             list(inventory_db.DEFAULT_CATEGORIES))
+            ok, msg = reg.add("  frozen   waffles ")
+            self.assertTrue(ok)
+            self.assertEqual(msg, "Frozen Waffles")
+            cats = reg.list_categories()
+            self.assertIn("Frozen Waffles", cats)
+            self.assertEqual(cats, sorted(cats, key=str.lower))
+            self.assertEqual(len(cats), 61)
+            self.assertTrue(reg.path.is_file())
+            reg2 = inventory_db.CategoryRegistry(base_dir=tmp)
+            self.assertIn("Frozen Waffles", reg2.list_categories())
+            # duplicates (case-insensitive, incl. defaults) are refused
+            self.assertFalse(reg.add("frozen waffles")[0])
+            self.assertFalse(reg.add("chips & crisps")[0])
+            self.assertFalse(reg.add("   ")[0])
+            self.assertEqual(len(reg.list_categories()), 61)
+
+    def test_corrupt_categories_file_falls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "categories.json"), "w") as fh:
+                fh.write("{not json")
+            reg = inventory_db.CategoryRegistry(base_dir=tmp)
+            self.assertEqual(reg.list_categories(),
+                             list(inventory_db.DEFAULT_CATEGORIES))
+
+    def test_resolve_preset_category(self):
+        r = inventory_db.resolve_preset_category
+        self.assertEqual(r("chips & crisps"), "Chips & Crisps")
+        self.assertEqual(r("  CHIPS & CRISPS "), "Chips & Crisps")
+        self.assertEqual(r("frozen_meat_&_seafood"),
+                         "Frozen Meat & Seafood")
+        self.assertEqual(r("Corn chips"), "")
+        self.assertEqual(r(""), "")
+        self.assertEqual(r(None), "")
+
+    def test_lookup_chain_conforms_or_infers_category(self):
+        saved = inventory_db.PROVIDERS
+        try:
+            inventory_db.PROVIDERS = [("p1", lambda code: ("found", {
+                "title": "Tortilla Chips", "category": "Corn chips"}))]
+            info, _, _ = inventory_db.lookup_chain("012000161155")
+            self.assertEqual(info["category"], "Chips & Crisps")
+
+            inventory_db.PROVIDERS = [("p1", lambda code: ("found", {
+                "title": "Something", "category": "chips & crisps"}))]
+            info, _, _ = inventory_db.lookup_chain("012000161155")
+            self.assertEqual(info["category"], "Chips & Crisps")
+
+            inventory_db.PROVIDERS = [("p1", lambda code: ("found", {
+                "title": "Whole Milk 1 Gallon", "brand": "Lactaid"}))]
+            info, _, _ = inventory_db.lookup_chain("012000161155")
+            self.assertEqual(info["category"], "Milk")
+
+            inventory_db.PROVIDERS = [("p1", lambda code: ("found", {
+                "title": "Movie Theater Popcorn",
+                "category": "Food > Snack Foods > Popcorn"}))]
+            info, _, _ = inventory_db.lookup_chain("012000161155")
+            self.assertEqual(info["category"], "Popcorn, Puffs & Pretzels")
+
+            inventory_db.PROVIDERS = [("p1", lambda code: ("found", {
+                "title": "Mystery Widget", "brand": "Acme"}))]
+            info, _, _ = inventory_db.lookup_chain("012000161155")
+            self.assertEqual(info["category"], "")
+        finally:
+            inventory_db.PROVIDERS = saved
+
+
+class TestCategoryInference(unittest.TestCase):
+    """Auto-assign preset categories to imported products."""
+
+    def test_title_inference_groceries(self):
+        ic = inventory_db.infer_category
+        cases = [
+            ("", "Whole Milk 1 Gallon", "Lactaid", "Milk"),
+            ("", "Greek Yogurt Plain", "Chobani", "Yogurt"),
+            ("", "Large Eggs 12 Count", "Eggland's Best", "Other Dairy"),
+            ("", "Cheddar Cheese Block", "Tillamook", "Cheese"),
+            ("", "Orange Juice", "Tropicana", "Beverages"),
+            ("", "Apple Juice", "Mott's", "Beverages"),
+            ("", "Ginger Ale", "", "Beverages"),
+            ("", "Dr Pepper Soda", "", "Beverages"),
+            ("", "Dark Roast Ground Coffee", "Folgers", "Coffee"),
+            ("", "Iced Tea Lemon", "Lipton", "Tea"),
+            ("", "All Purpose Flour", "King Arthur", "Baking Supplies"),
+            ("", "Spaghetti", "Barilla", "Pasta & Noodles"),
+            ("", "Jasmine Rice", "Lundberg", "Rice & Grains"),
+            ("", "Tomato Ketchup", "Heinz", "Condiments"),
+            ("", "BBQ Sauce Original", "Sweet Baby Ray's",
+             "Sauces & Marinades"),
+            ("", "Salsa Medium", "Tostitos", "Salsa"),
+            ("", "Peanut Butter Creamy", "Jif", "Nut Butters"),
+            ("", "Strawberry Jam", "Smucker's", "Jams & Preserves"),
+            ("", "White Bread", "Wonder", "Bakery & Bread"),
+            ("", "Flour Tortillas", "", "Bakery & Bread"),
+            ("", "Cooked Ham Slices", "Oscar Mayer", "Meat"),
+            ("", "Potato Chips Sea Salt", "Kettle", "Chips & Crisps"),
+            ("", "Microwave Popcorn Butter", "Orville",
+             "Popcorn, Puffs & Pretzels"),
+            ("", "Pretzel Crisps", "", "Popcorn, Puffs & Pretzels"),
+            ("", "Frozen Blueberries", "", "Frozen Fruit"),
+            ("", "Frozen Broccoli Florets", "", "Frozen Vegetables"),
+            ("", "Frozen Cheese Pizza", "DiGiorno", "Frozen Pizza"),
+            ("", "Vanilla Ice Cream", "Ben & Jerry's",
+             "Ice Cream & Frozen Desserts"),
+            ("", "Baby Diapers Size 3", "Pampers", "Baby & Toddler"),
+            ("", "Dry Dog Food Chicken", "Purina", "Pet Food & Supplies"),
+            ("", "Paper Towels 6 Rolls", "Bounty", "Household Essentials"),
+            ("", "Laundry Detergent", "Tide", "Laundry Care"),
+            ("", "Vitamin D3 1000 IU", "Nature Made", "Health & Wellness"),
+            ("", "Toothpaste Whitening", "Crest", "Personal Care"),
+            ("", "Shaving Cream", "", "Personal Care"),
+            ("", "Spaghetti Squash", "", "Produce"),
+            ("", "Baby Carrots", "", "Produce"),
+            ("", "Green Beans Fresh", "", "Produce"),
+            ("", "Canned Tomatoes", "", "Canned Goods"),
+            ("", "Holiday Cookies", "", "Cookies"),
+            ("", "Party Size Potato Chips", "", "Chips & Crisps"),
+            ("", "Cinnamon Rolls", "", "Bakery & Bread"),
+        ]
+        for raw, title, brand, expected in cases:
+            self.assertEqual(ic(raw, title, brand), expected, title)
+
+    def test_provider_category_conformance(self):
+        ic = inventory_db.infer_category
+        cases = {  # raw provider category (no title clues) -> preset
+            "Corn chips": "Chips & Crisps",
+            "Potato crisps": "Chips & Crisps",
+            "Dairy Products > Cheese": "Cheese",
+            "Cream cheeses": "Cheese",
+            "Food, Beverages & Tobacco > Food Items > Snack Foods > Popcorn":
+                "Popcorn, Puffs & Pretzels",
+            "Crackers (Appetizers)": "Crackers",
+            "Food, Beverages & Tobacco > Food Items > Fruits & Vegetables > "
+            "Fresh & Frozen Vegetables > Potatoes": "Produce",
+            "Chips & Crisps": "Chips & Crisps",
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(ic(raw, "", ""), expected, raw)
+
+    def test_description_and_brand_fallback(self):
+        ic = inventory_db.infer_category
+        self.assertEqual(
+            ic("", "Mystery", "Acme", "Frozen Chicken Nuggets"),
+            "Frozen Appetizers & Snacks")
+        self.assertEqual(ic("", "Mystery", "My Dad's Chips"),
+                         "Chips & Crisps")
+        # brand wins over a weak description hint only when nothing else hit
+        self.assertEqual(
+            ic("", "Mystery", "My Dad's Chips", "great for a dip"),
+            "Chips & Crisps")
+
+    def test_unresolved_left_blank_and_only_presets(self):
+        ic = inventory_db.infer_category
+        presets = set(inventory_db.DEFAULT_CATEGORIES)
+        self.assertEqual(ic("", "Mystery Widget", "Acme"), "")
+        self.assertEqual(ic("Miscellaneous", "Widget", "Acme"), "")
+        self.assertEqual(ic(None, None, None, None), "")
+        for title in ("Mystery Widget", "Potato Chips", "Frozen Pizza",
+                      "Tomato Ketchup", "Orange Juice", "Peanut Butter"):
+            self.assertIn(ic("", title, ""), presets | {""})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
