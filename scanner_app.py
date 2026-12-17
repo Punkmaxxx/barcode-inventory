@@ -829,9 +829,11 @@ class ScannerApp:
         self._buf: list[str] = []
         self._times: list[float] = []
         self._last_scan = (None, 0.0)
+        self.audit_mode: bool = False
         self._sort_col: str | None = None
         self._sort_desc: bool = False
         self._build_ui()
+        self._style_audit_button()
         self.root.bind_all("<Key>", self._on_global_key)
         self.root.after(120, self._poll_results)
         threading.Thread(target=self._queue_worker, daemon=True,
@@ -927,6 +929,15 @@ class ScannerApp:
             btn.pack(side="left", padx=(0, 4))
             btn.bind("<Enter>", lambda e, b=btn: b.configure(bg=MAC["separator"]))
             btn.bind("<Leave>", lambda e, b=btn: b.configure(bg=MAC["card"]))
+
+        # Audit catalog mode toggle (existing UPCs ignored; new UPCs queued)
+        self.audit_btn = tk.Button(
+            toolbar, text="Audit catalog", command=self._toggle_audit_mode,
+            font=MAC["font"] + (11,), bg=MAC["card"], fg=MAC["text"],
+            relief="flat", borderwidth=0, padx=10, pady=2, cursor="hand2")
+        self.audit_btn.pack(side="left", padx=(8, 4))
+        self.audit_btn.bind("<Enter>", self._on_audit_btn_enter)
+        self.audit_btn.bind("<Leave>", self._on_audit_btn_leave)
 
         # Export
         export_btn = tk.Button(toolbar, text="Export",
@@ -1410,6 +1421,47 @@ class ScannerApp:
             labels.append(self.label)
         self.db_combo.configure(values=labels)
 
+    def _update_window_title(self) -> None:
+        suffix = "  ·  AUDIT CATALOG" if self.audit_mode else ""
+        self.root.title(f"Barcode Inventory — {self.label}{suffix}")
+
+    def _style_audit_button(self) -> None:
+        if not hasattr(self, "audit_btn"):
+            return
+        if self.audit_mode:
+            self.audit_btn.configure(text="Audit catalog: ON",
+                                     bg=MAC["accent"], fg="white")
+        else:
+            self.audit_btn.configure(text="Audit catalog",
+                                     bg=MAC["card"], fg=MAC["text"])
+
+    def _on_audit_btn_enter(self, event=None) -> None:
+        if hasattr(self, "audit_btn"):
+            self.audit_btn.configure(
+                bg=MAC["accent_hover"] if self.audit_mode else MAC["separator"])
+
+    def _on_audit_btn_leave(self, event=None) -> None:
+        if hasattr(self, "audit_btn"):
+            self.audit_btn.configure(
+                bg=MAC["accent"] if self.audit_mode else MAC["card"])
+
+    def _toggle_audit_mode(self) -> None:
+        """Toggle audit catalog mode: ignore existing UPCs, add unique ones."""
+        self.audit_mode = not self.audit_mode
+        self._style_audit_button()
+        self._update_window_title()
+        if self.audit_mode:
+            self._log("Audit catalog mode ON — UPCs already in the current "
+                      "database are ignored (quantity unchanged); new UPCs are "
+                      "added and queued for lookup.")
+        else:
+            self._log("Audit catalog mode OFF — normal scanning "
+                      "(existing quantities increment).")
+        try:
+            self.scan_entry.focus_set()
+        except Exception:
+            pass
+
     def _switch_db(self, label: str) -> None:
         """Open the labeled database.
 
@@ -1429,7 +1481,7 @@ class ScannerApp:
         self.db_var.set(self.label)
         self.header_db_var.set(self.label)
         self._refresh_db_choices()
-        self.root.title(f"Barcode Inventory — {self.label}")
+        self._update_window_title()
         self.search_var.set("")
         self.refresh_list()
         self._update_queue_status()
@@ -1711,6 +1763,14 @@ class ScannerApp:
                       f"(possible mis-scan); recording anyway")
 
         existing = self.db.get(code)
+        audit_new = False
+        if self.audit_mode:
+            if existing is not None:
+                self._log(f"{code}: already in {self.label} — audit catalog "
+                          f"ignored (qty unchanged: {existing['quantity_on_hand']})")
+                return
+            audit_new = True
+
         if existing and existing["lookup_status"] == "found":
             rec = self.db.record_scan(code, None, [], 1)
             self._log(f"{code}  {rec['title'] or '(no title)'}  "
@@ -1726,12 +1786,20 @@ class ScannerApp:
         self.db.queue_lookup(code)
         already = code in self._pending_jobs.get(db_slug, {})
         if already:
-            self._log(f"{code}: scan recorded ({self.label}, qty "
-                      f"{rec['quantity_on_hand']}) — lookup already queued")
+            if audit_new:
+                self._log(f"{code}: audit catalog — new UPC added to {self.label} "
+                          f"(qty {rec['quantity_on_hand']}) — lookup already queued")
+            else:
+                self._log(f"{code}: scan recorded ({self.label}, qty "
+                          f"{rec['quantity_on_hand']}) — lookup already queued")
         else:
             self._enqueue_lookup_job(db_slug, code)
-            self._log(f"{code}: scan recorded as unknown in {self.label} "
-                      f"(qty {rec['quantity_on_hand']}) — queued for lookup")
+            if audit_new:
+                self._log(f"{code}: audit catalog — new UPC added to {self.label} "
+                          f"(qty {rec['quantity_on_hand']}) — queued for lookup")
+            else:
+                self._log(f"{code}: scan recorded as unknown in {self.label} "
+                          f"(qty {rec['quantity_on_hand']}) — queued for lookup")
         self.refresh_list(prefer_code=code)
         self._update_queue_status()
 

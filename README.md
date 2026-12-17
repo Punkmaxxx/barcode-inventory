@@ -28,6 +28,12 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
   the main table (or use the “Category for selected product” dropdown) to
   pick or clear a preset category and save immediately, without opening the
   product-details window.
+- **Audit catalog mode (toolbar toggle)** — curate a database against the
+  physical aisle: scanning a UPC already present in the current database is
+  ignored completely (no quantity change, no lookup); an unseen UPC is added
+  once as an unknown placeholder (qty 1) and queued for lookup like a normal
+  scan. The mode stays ON across database switches/new databases, and the
+  button (`Audit catalog: ON`) plus window title show the active state.
 - **Resilient lookups** — unknown/new UPCs are written into the database
   immediately as `lookup_status = not_found` with their quantity, then
   enriched when the online lookup finishes; nothing can be lost while
@@ -276,6 +282,17 @@ spotty, a lookup that failed due to network errors is retried briefly (up to
 kept as an unknown row with its quantity. Scanning the same queued code
 again immediately increments its quantity instead of starting a second
 lookup.
+
+**Audit catalog mode (GUI):** press **Audit catalog** on the toolbar to
+switch scanning into catalog-curation mode. Every scan first checks the
+current database by UPC: if the UPC exists (found or unknown), the scan is
+ignored with no quantity change and no lookup. If it is new, it is saved once
+as an unknown placeholder with qty 1 and added to that database's persistent
+lookup queue exactly like a normal unknown scan. Audit mode persists when you
+switch databases or create a new one, so you can walk aisle by aisle; new-UPC
+lookups keep finishing per database through the same per-database queue. The
+button turns highlighted (`Audit catalog: ON`) and the window title appends
+`AUDIT CATALOG` while active.
 
 ## Database schema (`products` table, SQLite)
 

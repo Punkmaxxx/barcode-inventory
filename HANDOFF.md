@@ -69,6 +69,24 @@
   editor. Verified headlessly under Xvfb (real popdown post + item click)
   and with a `gc.collect()` regression test; 76/76 tests pass; commits
   `0858353` / `58b9ca7` (web table inline `<select>`) / follow-up fix commit.
+- **Audit catalog mode** (2026-12-17) — toolbar button `Audit catalog`
+  (`self.audit_btn`, `self.audit_mode`) toggles catalog-curation scanning
+  via `_toggle_audit_mode()` / `_style_audit_button()` /
+  `_update_window_title()` (active button text `Audit catalog: ON`, accent
+  background, title suffix `AUDIT CATALOG`). `process_scan()` checks
+  `self.db.get(code)` first when audit mode is on: any existing row (found or
+  unknown) is logged as `audit catalog ignored` and returns immediately with
+  no quantity change and no lookup; an unseen UPC falls through to the normal
+  new-UPC path (placeholder `lookup_status='not_found'` qty 1 +
+  `queue_lookup` / `_enqueue_lookup_job` for the current DB). Mode is NOT
+  cleared by `_switch_db()`, so it persists across database switches/new
+  databases, and new-UPC lookups use the same persistent per-database queue.
+  Headless Xvfb test `test_audit_catalog_gui.py` verified ignore behavior,
+  qty preservation, queue persistence across switch/new DB, and toggle-off
+  normal increments. Web parity: `/inventory/` has `Audit catalog` button
+  (`state.auditMode`, `audit:true` in scan API; server returns
+  `audit:{ignored:true}` without mutation or `audit:{added:true}` for new
+  UPCs; mode persists across DB switch and offline outbox).
 - **Brand normalization** (2026-12-15) — `normalize_brand(value)` in
   inventory_db.py runs on imported `brand` inside `lookup_chain()` (never on
   manual edits). Rules: collapse/trim whitespace + NBSP; curly → straight
