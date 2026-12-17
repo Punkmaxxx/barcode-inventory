@@ -44,6 +44,23 @@
   Chips DB remapped 149 rows -> Chips & Crisps 106, Popcorn, Puffs &
   Pretzels 38, Cheese 2, Crackers 2, General Merchandise 1 (backup
   databases/backups/chips-cats-*.db).
+- **Main-table category curation** (2026-12-16) — curate/amend categories
+  without opening the edit screen. `ScannerApp` has an always-visible
+  “Category for selected product” readonly Combobox (`table_cat_combo`,
+  values `— No category —` + `CategoryRegistry.list_categories()`) kept in
+  sync with the selected Treeview row via `<<TreeviewSelect>>` /
+  `_on_tree_selection()`; choosing a value calls `_apply_category_from_table()`
+  → `_set_category_for_code()` → `InventoryDB.update_fields(code,
+  {"category": ...})`, logs the change, and refreshes preserving selection.
+  Clicking any Category cell (`#4` from `identify_column`) also overlays an
+  inline readonly Combobox directly on that cell
+  (`_open_inline_category_editor()` via `tree.bbox(row, "category")`),
+  saving on `<<ComboboxSelected>>`; double-click in the Category column is
+  intercepted so it does not open `DetailPopover` (other columns still do).
+  The global scanner-burst handler skips `table_cat_combo`, `refresh_list()`
+  closes any inline editor first, and newly added categories refresh picker
+  values. Verified headlessly under Xvfb on a temp database; 75/75 tests pass.
+  Commits `0858353` / `58b9ca7` (web table inline `<select>`).
 - **Brand normalization** (2026-12-15) — `normalize_brand(value)` in
   inventory_db.py runs on imported `brand` inside `lookup_chain()` (never on
   manual edits). Rules: collapse/trim whitespace + NBSP; curly → straight
@@ -233,7 +250,17 @@ python3 -m unittest test_inventory -v                # tests
   object, not the string). Main-screen "＋ Add category" opens a
   `wait_window` dialog — drive it with `root.after` polling for the
   Toplevel by title. `_save_product` refuses categories not in the
-  registry list.
+  registry list. For main-table curation there are two paths sharing
+  `_set_category_for_code()`: the `Category for selected product`
+  Combobox (`table_cat_combo`, kept in sync by `_on_tree_selection()` on
+  `<<TreeviewSelect>>` / `refresh_list()`) and clicking a Category cell
+  (`#4` from `identify_column`) to overlay an inline Combobox via
+  `_open_inline_category_editor()` using `tree.bbox(row, "category")`;
+  double-click in that column is intercepted so it does not open
+  `DetailPopover`. Keep `table_cat_combo` in the `_on_global_key()` skip
+  list, call `_close_inline_category_editor()` at the start of
+  `refresh_list()`, and refresh picker values after `_add_category_ui`.
+  Test headlessly under Xvfb with a temp `DatabaseRegistry(base_dir=...)`.
 - Brand normalization: `normalize_brand()` applies to imported `brand` in
   `lookup_chain()` only (manual edits stay verbatim, like unit conversion).
   Do NOT blindly `.title()`: preserve short acronyms (USA, SA/NV, P&G,
