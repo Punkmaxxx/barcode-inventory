@@ -267,7 +267,10 @@ database or creating a new one does **not** clear the backlog — the old
 database's lookups keep finishing and write into that old database while the
 new database gets its own queue, and pending lookups resume on restart. The
 header shows per-database progress, e.g. `Lookup queue: Chips — 3 pending` or
-`Lookup queue: 4 pending (Chips 3 · New aisle 1)`. If the connection is
+`Lookup queue: 4 pending (Chips 3 · New aisle 1)`. The cloud `/inventory/` web
+app mirrors this queue in D1 (`inventory_lookup_queue`) with the same
+placeholder-first, per-database persistence semantics (see
+`spoilage-tracker/web/README.md`). If the connection is
 spotty, a lookup that failed due to network errors is retried briefly (up to
 3 attempts) before staying unknown; a clean "not found" from all sources is
 kept as an unknown row with its quantity. Scanning the same queued code

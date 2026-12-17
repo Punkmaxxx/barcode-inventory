@@ -145,7 +145,8 @@
   `_queue_refresh()` handles Re-lookup (delta 0, quantity unchanged).
   Verified headlessly via `test_queue_per_db_gui.py` (switch/new DB, restart
   resume, rename/delete while pending) + `TestPendingLookupQueue` in
-  `test_inventory.py`.
+  `test_inventory.py`. Web parity: `spoilage-tracker/web/src/inventory_products.js`
+  uses the matching D1 queue table `inventory_lookup_queue` and UI poller.
 - **Editable product details** (2026-12-15) — double-clicking a row opens
   `DetailPopover` as an editable form: every editable column of the products
   table (`inventory_db.EDITABLE_FIELDS` — title, brand, manufacturer,
