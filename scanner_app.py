@@ -1157,6 +1157,7 @@ class ScannerApp:
                 editor.destroy()
             except tk.TclError:
                 pass
+            self._cat_editor_var = None
 
     def _on_tree_selection(self, event=None) -> None:
         code = self._selected_code()
@@ -1227,12 +1228,15 @@ class ScannerApp:
         editor.place(x=x, y=y, width=max(w, 220), height=max(h, 26))
 
         def close() -> None:
-            if getattr(self, "_cat_editor", None) is editor:
+            ours = getattr(self, "_cat_editor", None) is editor
+            if ours:
                 self._cat_editor = None
             try:
                 editor.destroy()
             except tk.TclError:
                 pass
+            if ours:
+                self._cat_editor_var = None
 
         def commit(event=None) -> None:
             chosen = var.get()
@@ -1240,10 +1244,36 @@ class ScannerApp:
             category = "" if chosen == NO_CATEGORY_LABEL else chosen
             self._set_category_for_code(code, category)
 
+        def focus_lost(event=None) -> None:
+            # The dropdown popup takes focus while open. Check shortly after
+            # focus leaves and only close if the popdown is not mapped and
+            # focus is no longer on the editor; otherwise the selector would
+            # disappear the instant Post opens the list.
+            def check() -> None:
+                if getattr(self, "_cat_editor", None) is not editor:
+                    return
+                try:
+                    popdown = str(editor.tk.call("ttk::combobox::PopdownWindow",
+                                                 str(editor)))
+                    mapped = str(editor.tk.call("winfo", "ismapped", popdown))
+                    if mapped not in ("0", ""):
+                        return
+                except tk.TclError:
+                    pass
+                if self.root.focus_get() is editor:
+                    return
+                close()
+            self.root.after(80, check)
+
         editor.bind("<<ComboboxSelected>>", commit)
         editor.bind("<Escape>", lambda e: close())
-        editor.bind("<FocusOut>", lambda e: close())
+        editor.bind("<FocusOut>", focus_lost)
+        # Keep the StringVar referenced on self: a local var gets garbage
+        # collected after this method returns, which blanks the readonly
+        # Combobox and breaks selection (the top-bar picker avoids this by
+        # using self.table_cat_var).
         self._cat_editor = editor
+        self._cat_editor_var = var
         self.root.after(20, lambda: editor.focus_set()
                               if getattr(self, "_cat_editor", None) is editor else None)
 

@@ -59,8 +59,16 @@
   intercepted so it does not open `DetailPopover` (other columns still do).
   The global scanner-burst handler skips `table_cat_combo`, `refresh_list()`
   closes any inline editor first, and newly added categories refresh picker
-  values. Verified headlessly under Xvfb on a temp database; 75/75 tests pass.
-  Commits `0858353` / `58b9ca7` (web table inline `<select>`).
+  values. **Tk pitfalls fixed (2026-12-16 evening):** (1) keep the inline
+  Combobox StringVar referenced on `self` (`_cat_editor_var`) — a local
+  StringVar is garbage-collected after the method returns, blanking the
+  Combobox and breaking selection (the top picker avoids this with
+  `table_cat_var`); (2) don't close on raw `<FocusOut>` — posting the
+  dropdown moves focus to the popdown list, so defer ~80ms and skip close
+  while `ttk::combobox::PopdownWindow(...)` is mapped or focus is still the
+  editor. Verified headlessly under Xvfb (real popdown post + item click)
+  and with a `gc.collect()` regression test; 75/75 tests pass; commits
+  `0858353` / `58b9ca7` (web table inline `<select>`) / follow-up fix commit.
 - **Brand normalization** (2026-12-15) — `normalize_brand(value)` in
   inventory_db.py runs on imported `brand` inside `lookup_chain()` (never on
   manual edits). Rules: collapse/trim whitespace + NBSP; curly → straight
