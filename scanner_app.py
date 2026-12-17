@@ -172,6 +172,8 @@ def is_rapid_sequence(times, max_gap: float = 0.08) -> bool:
 
 # ── Table sorting ────────────────────────────────────────────────────
 
+NO_CATEGORY_LABEL = "— No category —"
+
 SORT_KEYS = {
     "upc": lambda r: (r.get("upc") or "").lower(),
     "title": lambda r: (r.get("title") or "").lower(),
@@ -995,6 +997,24 @@ class ScannerApp:
         add_cat_btn.bind("<Leave>", lambda e: add_cat_btn.configure(
             bg=MAC["card"]))
 
+        # ── Quick category edit row ──
+        cat_row = tk.Frame(root, bg=MAC["bg"])
+        cat_row.pack(fill="x", padx=24, pady=(6, 0))
+        tk.Label(cat_row, text="Category for selected product:",
+                 font=MAC["font"] + (11,), fg=MAC["secondary"],
+                 bg=MAC["bg"]).pack(side="left")
+        self.table_cat_var = tk.StringVar(value="")
+        self.table_cat_combo = ttk.Combobox(cat_row, textvariable=self.table_cat_var,
+                                            state="disabled", width=30,
+                                            font=MAC["font"] + (11,))
+        self.table_cat_combo.pack(side="left", padx=(6, 8))
+        self.table_cat_combo.bind("<<ComboboxSelected>>",
+                                  self._apply_category_from_table)
+        tk.Label(cat_row,
+                 text="(choose a row, then pick a category — saves immediately)",
+                 font=MAC["font"] + (10,), fg=MAC["tertiary"],
+                 bg=MAC["bg"]).pack(side="left")
+
         # ── Product table ──
         table_frame = tk.Frame(root, bg=MAC["bg"])
         table_frame.pack(fill="both", expand=True, padx=24, pady=(10, 0))
@@ -1018,7 +1038,9 @@ class ScannerApp:
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
-        self.tree.bind("<Double-1>", lambda e: self.show_selected_details())
+        self.tree.bind("<Button-1>", self._on_tree_click)
+        self.tree.bind("<Double-1>", self._on_tree_double_click)
+        self.tree.bind("<<TreeviewSelect>>", self._on_tree_selection)
 
         # Alternating row colors via tag
         self.tree.tag_configure("even", background=MAC["card"])
@@ -1072,6 +1094,7 @@ class ScannerApp:
             f"{s['units']} units on hand")
 
     def refresh_list(self, prefer_code: str | None = None) -> None:
+        self._close_inline_category_editor()
         query = self.search_var.get() if hasattr(self, "search_var") else ""
         rows = self.db.search(query, limit=1000)
         if self._sort_col:
@@ -1089,6 +1112,8 @@ class ScannerApp:
             self.tree.focus(prefer_code)
             self.tree.see(prefer_code)
         self.update_stats()
+        if hasattr(self, "table_cat_combo"):
+            self._on_tree_selection()
 
     # ------------------------------------------------------------------
     # Column sorting (heading click: ascending first, again: descending)
@@ -1115,6 +1140,136 @@ class ScannerApp:
     def _selected_code(self) -> str | None:
         sel = self.tree.selection()
         return sel[0] if sel else None
+
+    # ------------------------------------------------------------------
+    # Inline category picker in the main screen (selected row)
+    # ------------------------------------------------------------------
+    def _refresh_table_category_choices(self) -> list[str]:
+        choices = [NO_CATEGORY_LABEL] + list(self.category_reg.list_categories())
+        self.table_cat_combo.configure(values=choices)
+        return choices
+
+    def _close_inline_category_editor(self) -> None:
+        editor = getattr(self, "_cat_editor", None)
+        if editor is not None:
+            self._cat_editor = None
+            try:
+                editor.destroy()
+            except tk.TclError:
+                pass
+
+    def _on_tree_selection(self, event=None) -> None:
+        code = self._selected_code()
+        if not code:
+            self.table_cat_var.set("")
+            self.table_cat_combo.configure(state="disabled")
+            return
+        row = self.db.get(code)
+        if not row:
+            self.table_cat_var.set("")
+            self.table_cat_combo.configure(state="disabled")
+            return
+        self._refresh_table_category_choices()
+        cat = row.get("category") or ""
+        self.table_cat_var.set(cat if cat else NO_CATEGORY_LABEL)
+        self.table_cat_combo.configure(state="readonly")
+
+    def _set_category_for_code(self, code: str, category: str) -> bool:
+        """Validate + save a category for one row (shared by picker and inline cell)."""
+        if category and category not in self.category_reg.list_categories():
+            self._log(f"{code}: invalid category {category!r}; not saved")
+            self._on_tree_selection()
+            return False
+        row = self.db.get(code)
+        if not row:
+            return False
+        if (row.get("category") or "") == category:
+            return True
+        try:
+            self.db.update_fields(code, {"category": category})
+        except ValueError as exc:
+            self._log(f"{code}: category update failed: {exc}")
+            self._on_tree_selection()
+            return False
+        shown = category or "(no category)"
+        self._log(f"{code}: category set to {shown}")
+        self.refresh_list(prefer_code=code)
+        return True
+
+    def _apply_category_from_table(self, event=None) -> None:
+        code = self._selected_code()
+        if not code:
+            self._log("Select a product row first.")
+            return
+        chosen = self.table_cat_var.get()
+        category = "" if chosen == NO_CATEGORY_LABEL else chosen
+        self._set_category_for_code(code, category)
+
+    def _open_inline_category_editor(self, code: str) -> None:
+        """Overlay a category dropdown on the category cell of a row."""
+        self._close_inline_category_editor()
+        row = self.db.get(code)
+        if not row or not self.tree.exists(code):
+            return
+        bbox = self.tree.bbox(code, "category")
+        if not bbox:
+            self.tree.see(code)
+            self.tree.update_idletasks()
+            bbox = self.tree.bbox(code, "category")
+        if not bbox:
+            return
+        x, y, w, h = bbox
+        values = [NO_CATEGORY_LABEL] + list(self.category_reg.list_categories())
+        cat = row.get("category") or ""
+        var = tk.StringVar(value=cat if cat else NO_CATEGORY_LABEL)
+        editor = ttk.Combobox(self.tree, textvariable=var, values=values,
+                              state="readonly", font=MAC["font"] + (11,))
+        editor.place(x=x, y=y, width=max(w, 220), height=max(h, 26))
+
+        def close() -> None:
+            if getattr(self, "_cat_editor", None) is editor:
+                self._cat_editor = None
+            try:
+                editor.destroy()
+            except tk.TclError:
+                pass
+
+        def commit(event=None) -> None:
+            chosen = var.get()
+            close()
+            category = "" if chosen == NO_CATEGORY_LABEL else chosen
+            self._set_category_for_code(code, category)
+
+        editor.bind("<<ComboboxSelected>>", commit)
+        editor.bind("<Escape>", lambda e: close())
+        editor.bind("<FocusOut>", lambda e: close())
+        self._cat_editor = editor
+        self.root.after(20, lambda: editor.focus_set()
+                              if getattr(self, "_cat_editor", None) is editor else None)
+
+    def _on_tree_click(self, event):
+        row = self.tree.identify_row(event.y)
+        col = self.tree.identify_column(event.x)
+        if row and col == "#4":
+            self.tree.selection_set(row)
+            self.tree.focus(row)
+            self._on_tree_selection()
+            self.root.after(20, lambda r=row: self._open_inline_category_editor(r)
+                            if self.tree.exists(r) else None)
+            return "break"
+        return None
+
+    def _on_tree_double_click(self, event):
+        row = self.tree.identify_row(event.y)
+        col = self.tree.identify_column(event.x)
+        if row and col == "#4":
+            self.tree.selection_set(row)
+            self.tree.focus(row)
+            self._on_tree_selection()
+            if getattr(self, "_cat_editor", None) is None:
+                self._open_inline_category_editor(row)
+            return "break"
+        self.show_selected_details()
 
     # ------------------------------------------------------------------
     # Labeled-database switching
@@ -1220,6 +1375,8 @@ class ScannerApp:
         if added["name"]:
             self._log(f"Added category '{added['name']}' to the category "
                       f"dropdown")
+            self._refresh_table_category_choices()
+            self._on_tree_selection()
 
     def _new_database_ui(self) -> None:
         dialog = tk.Toplevel(self.root)
@@ -1370,6 +1527,8 @@ class ScannerApp:
         if event.widget is getattr(self, "search_entry", None):
             return
         if event.widget is getattr(self, "db_combo", None):
+            return
+        if event.widget is getattr(self, "table_cat_combo", None):
             return
         if event.keysym in ("Return", "KP_Enter"):
             if len(self._buf) >= 8 and is_rapid_sequence(self._times):

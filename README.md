@@ -24,6 +24,10 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
   product-details window: every database field is a text entry; **Save
   changes** validates (prices, quantity, nutrition JSON) and writes back to
   SQLite.
+- **Quick category curation from the table** — click any Category cell in
+  the main table (or use the “Category for selected product” dropdown) to
+  pick or clear a preset category and save immediately, without opening the
+  product-details window.
 - **Resilient lookups** — unknown codes are stored with
   `lookup_status = not_found` and can be re-looked-up later without losing
   counts.
