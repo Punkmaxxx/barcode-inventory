@@ -803,6 +803,242 @@ class EditDatabasesDialog(tk.Toplevel):
             messagebox.showerror("Delete database", message, parent=self)
 
 
+# ── Audit inventory popup ───────────────────────────────────────────
+
+class InventoryAuditDialog(tk.Toplevel):
+    """Simple units-on-hand popup for Audit inventory mode.
+
+    Saves the entered whole number as the absolute stock value on Enter,
+    on window close / Escape, or automatically after 5 seconds. A scanner
+    burst arriving while the popup is focused is treated as the next item:
+    the current field value is auto-saved, the popup closes, and the next
+    UPC is processed (so rapid aisle counting never loses figures).
+    """
+    AUTO_SAVE_MS = 5000
+
+    def __init__(self, app, code: str, row: dict):
+        super().__init__(app.root)
+        self.app = app
+        self.code = code
+        self.row = dict(row)
+        self._closed = False
+        self._timer_id = None
+        self._focus_id = None
+        self._scanner_active = False
+        self._scanner_digits: list[str] = []
+        self._last_digit_t: float | None = None
+        self._run_digits: list[str] = []
+        self._run_start_value = str(self.row.get("quantity_on_hand") or 0)
+
+        self.title("Audit inventory — Units on hand")
+        self.configure(bg=MAC["card"])
+        self.transient(app.root)
+        self.resizable(False, False)
+
+        outer = tk.Frame(self, bg=MAC["card"], padx=20, pady=16)
+        outer.pack(fill="both", expand=True)
+
+        tk.Label(outer, text="Audit inventory", font=MAC["font"] + (11, "bold"),
+                 fg=MAC["green"], bg=MAC["card"], anchor="w").pack(fill="x")
+        title = self.row.get("title") or "(unknown product)"
+        tk.Label(outer, text=title, font=MAC["font"] + (14, "bold"),
+                 fg=MAC["text"], bg=MAC["card"], anchor="w",
+                 wraplength=400, justify="left").pack(fill="x", pady=(4, 0))
+        meta_parts = [self.code]
+        for key in ("brand", "size", "category"):
+            val = self.row.get(key)
+            if val:
+                meta_parts.append(str(val))
+        tk.Label(outer, text=" · ".join(meta_parts), font=MAC["font"] + (11,),
+                 fg=MAC["secondary"], bg=MAC["card"], anchor="w",
+                 wraplength=400, justify="left").pack(fill="x", pady=(2, 10))
+
+        qty_row = tk.Frame(outer, bg=MAC["card"])
+        qty_row.pack(fill="x")
+        tk.Label(qty_row, text="Units on hand:", font=MAC["font"] + (12,),
+                 fg=MAC["text"], bg=MAC["card"]).pack(side="left")
+        self.qty_var = tk.StringVar(value=str(self.row.get("quantity_on_hand") or 0))
+        self.qty_entry = tk.Entry(
+            qty_row, textvariable=self.qty_var, font=MAC["font"] + (18,),
+            width=10, justify="center", relief="solid", borderwidth=1,
+            highlightthickness=0)
+        self.qty_entry.pack(side="left", padx=(8, 0))
+        self.error_var = tk.StringVar(value="")
+        tk.Label(outer, textvariable=self.error_var, font=MAC["font"] + (10,),
+                 fg=MAC["orange"], bg=MAC["card"], anchor="w").pack(fill="x",
+                                                                  pady=(4, 0))
+        tk.Label(outer,
+                 text="Enter saves · auto-saves and closes after 5 seconds · "
+                      "scanning next UPC saves this count and advances",
+                 font=MAC["font"] + (10,), fg=MAC["secondary"],
+                 bg=MAC["card"], anchor="w", wraplength=420,
+                 justify="left").pack(fill="x", pady=(2, 8))
+
+        btn_row = tk.Frame(outer, bg=MAC["card"])
+        btn_row.pack(fill="x")
+        self.save_btn = tk.Button(
+            btn_row, text="Save (Enter)",
+            command=lambda: self._save_and_close("enter"),
+            font=MAC["font"] + (11,), bg=MAC["green"], fg="white",
+            relief="flat", borderwidth=0, padx=14, pady=4, cursor="hand2")
+        self.save_btn.pack(side="right")
+
+        self.qty_entry.bind("<KeyPress>", self._on_entry_key)
+        self.qty_entry.bind("<Return>", self._on_return)
+        self.qty_entry.bind("<KP_Enter>", self._on_return)
+        self.bind("<Escape>", lambda e: self._save_and_close("escape"))
+        self.protocol("WM_DELETE_WINDOW",
+                      lambda: self._save_and_close("close"))
+
+        self.update_idletasks()
+        try:
+            x = app.root.winfo_rootx() + max(
+                0, (app.root.winfo_width() - self.winfo_reqwidth()) // 2)
+            y = app.root.winfo_rooty() + max(
+                0, (app.root.winfo_height() - self.winfo_reqheight()) // 3)
+            self.geometry(f"+{x}+{y}")
+        except tk.TclError:
+            pass
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self._focus_id = self.after(20, self._focus_entry)
+        self._timer_id = self.after(self.AUTO_SAVE_MS, self._auto_save)
+
+    def _focus_entry(self) -> None:
+        if self._closed:
+            return
+        try:
+            self.qty_entry.focus_set()
+            self.qty_entry.selection_range(0, "end")
+            self.qty_entry.icursor("end")
+        except tk.TclError:
+            pass
+
+    def _reset_run(self) -> None:
+        self._last_digit_t = None
+        self._run_digits = []
+
+    def _on_entry_key(self, event):
+        ch = event.char or ""
+        if not (len(ch) == 1 and ch.isdigit()):
+            self._reset_run()
+            return None
+        now = time.monotonic()
+        if self._scanner_active:
+            self._scanner_digits.append(ch)
+            self._last_digit_t = now
+            return "break"
+        if self._last_digit_t is not None and now - self._last_digit_t <= 0.08:
+            self._run_digits.append(ch)
+            if len(self._run_digits) >= 8:
+                # Scanner burst: restore the user's figures and collect UPC.
+                self.qty_var.set(self._run_start_value)
+                self._scanner_active = True
+                self._scanner_digits = list(self._run_digits)
+                self._last_digit_t = now
+                try:
+                    self.app._buf, self.app._times = [], []
+                except Exception:
+                    pass
+                return "break"
+            self._last_digit_t = now
+            return None
+        self._run_start_value = self.qty_var.get()
+        self._run_digits = [ch]
+        self._last_digit_t = now
+        return None
+
+    def _on_return(self, event=None):
+        if self._closed:
+            return "break"
+        if self._scanner_active:
+            next_code = "".join(self._scanner_digits)
+            self._save_and_close("scan")
+            self._scanner_active = False
+            self._scanner_digits = []
+            self._reset_run()
+            if len(next_code) >= 8:
+                self.app._handle_code(next_code)
+            return "break"
+        self._save_and_close("enter")
+        return "break"
+
+    def close_for_new_scan(self) -> None:
+        self._save_and_close("scan")
+
+    def _auto_save(self) -> None:
+        self._timer_id = None
+        if not self._closed:
+            self._save_and_close("timeout")
+
+    def _save_and_close(self, reason: str = "enter") -> bool:
+        if self._closed:
+            return False
+        raw = self.qty_var.get().strip()
+        valid = bool(raw) and raw.isdigit()
+        if not valid:
+            if reason in ("enter", "save"):
+                self.error_var.set("Enter units on hand as a whole number (0 or more).")
+                return False
+            self.app._log(f"{self.code}: audit inventory — no valid units entered; "
+                          f"stock unchanged.")
+            self._close_dialog(focus=True)
+            return False
+        value = int(raw)
+        old = int(self.row.get("quantity_on_hand") or 0)
+        self._close_dialog(focus=True)
+        try:
+            self.app.db.set_quantity(self.code, value)
+        except Exception as exc:
+            self.app._log(f"{self.code}: audit inventory save failed: {exc}")
+            return False
+        reasons = {
+            "enter": "saved with Enter",
+            "timeout": "auto-saved after 5s",
+            "scan": "saved before next scan",
+            "escape": "saved on close",
+            "close": "saved on close",
+        }
+        self.app._log(
+            f"{self.code}  {self.row.get('title') or '(unknown product)'}  "
+            f"audit inventory — stock {old} → {value} "
+            f"({reasons.get(reason, 'saved')})")
+        self.app.refresh_list(prefer_code=self.code)
+        return True
+
+    def _close_dialog(self, focus: bool = True) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for aid in (self._timer_id, self._focus_id):
+            if aid:
+                try:
+                    self.after_cancel(aid)
+                except tk.TclError:
+                    pass
+        if getattr(self.app, "_inventory_audit_popup", None) is self:
+            self.app._inventory_audit_popup = None
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+        try:
+            self.app._buf, self.app._times = [], []
+        except Exception:
+            pass
+        if focus and getattr(self.app, "inventory_audit_mode", False):
+            try:
+                self.app.scan_entry.focus_set()
+            except Exception:
+                pass
+
+
 # ── Main app ─────────────────────────────────────────────────────────
 
 class ScannerApp:
@@ -830,6 +1066,8 @@ class ScannerApp:
         self._times: list[float] = []
         self._last_scan = (None, 0.0)
         self.audit_mode: bool = False
+        self.inventory_audit_mode: bool = False
+        self._inventory_audit_popup = None
         self._sort_col: str | None = None
         self._sort_desc: bool = False
         self._build_ui()
@@ -938,6 +1176,13 @@ class ScannerApp:
         self.audit_btn.pack(side="left", padx=(8, 4))
         self.audit_btn.bind("<Enter>", self._on_audit_btn_enter)
         self.audit_btn.bind("<Leave>", self._on_audit_btn_leave)
+        self.inventory_audit_btn = tk.Button(
+            toolbar, text="Audit inventory", command=self._toggle_inventory_audit_mode,
+            font=MAC["font"] + (11,), bg=MAC["card"], fg=MAC["text"],
+            relief="flat", borderwidth=0, padx=10, pady=2, cursor="hand2")
+        self.inventory_audit_btn.pack(side="left", padx=(0, 4))
+        self.inventory_audit_btn.bind("<Enter>", self._on_inventory_audit_btn_enter)
+        self.inventory_audit_btn.bind("<Leave>", self._on_inventory_audit_btn_leave)
 
         # Export
         export_btn = tk.Button(toolbar, text="Export",
@@ -1422,18 +1667,28 @@ class ScannerApp:
         self.db_combo.configure(values=labels)
 
     def _update_window_title(self) -> None:
-        suffix = "  ·  AUDIT CATALOG" if self.audit_mode else ""
+        suffix = ""
+        if self.audit_mode:
+            suffix = "  ·  AUDIT CATALOG"
+        elif self.inventory_audit_mode:
+            suffix = "  ·  AUDIT INVENTORY"
         self.root.title(f"Barcode Inventory — {self.label}{suffix}")
 
     def _style_audit_button(self) -> None:
-        if not hasattr(self, "audit_btn"):
-            return
-        if self.audit_mode:
-            self.audit_btn.configure(text="Audit catalog: ON",
-                                     bg=MAC["accent"], fg="white")
-        else:
-            self.audit_btn.configure(text="Audit catalog",
-                                     bg=MAC["card"], fg=MAC["text"])
+        if hasattr(self, "audit_btn"):
+            if self.audit_mode:
+                self.audit_btn.configure(text="Audit catalog: ON",
+                                         bg=MAC["accent"], fg="white")
+            else:
+                self.audit_btn.configure(text="Audit catalog",
+                                         bg=MAC["card"], fg=MAC["text"])
+        if hasattr(self, "inventory_audit_btn"):
+            if self.inventory_audit_mode:
+                self.inventory_audit_btn.configure(text="Audit inventory: ON",
+                                                   bg=MAC["green"], fg="white")
+            else:
+                self.inventory_audit_btn.configure(text="Audit inventory",
+                                                   bg=MAC["card"], fg=MAC["text"])
 
     def _on_audit_btn_enter(self, event=None) -> None:
         if hasattr(self, "audit_btn"):
@@ -1445,9 +1700,24 @@ class ScannerApp:
             self.audit_btn.configure(
                 bg=MAC["accent"] if self.audit_mode else MAC["card"])
 
+    def _on_inventory_audit_btn_enter(self, event=None) -> None:
+        if hasattr(self, "inventory_audit_btn"):
+            self.inventory_audit_btn.configure(
+                bg="#2FB350" if self.inventory_audit_mode else MAC["separator"])
+
+    def _on_inventory_audit_btn_leave(self, event=None) -> None:
+        if hasattr(self, "inventory_audit_btn"):
+            self.inventory_audit_btn.configure(
+                bg=MAC["green"] if self.inventory_audit_mode else MAC["card"])
+
     def _toggle_audit_mode(self) -> None:
         """Toggle audit catalog mode: ignore existing UPCs, add unique ones."""
         self.audit_mode = not self.audit_mode
+        if self.audit_mode:
+            self.inventory_audit_mode = False
+            popup = getattr(self, "_inventory_audit_popup", None)
+            if popup is not None:
+                popup.close_for_new_scan()
         self._style_audit_button()
         self._update_window_title()
         if self.audit_mode:
@@ -1461,6 +1731,41 @@ class ScannerApp:
             self.scan_entry.focus_set()
         except Exception:
             pass
+
+    def _toggle_inventory_audit_mode(self) -> None:
+        """Toggle Audit inventory mode: popup units-on-hand per scanned item."""
+        self.inventory_audit_mode = not self.inventory_audit_mode
+        if self.inventory_audit_mode:
+            self.audit_mode = False
+        else:
+            popup = getattr(self, "_inventory_audit_popup", None)
+            if popup is not None:
+                popup.close_for_new_scan()
+        self._style_audit_button()
+        self._update_window_title()
+        if self.inventory_audit_mode:
+            self._log("Audit inventory mode ON — scanning an item in the "
+                      "current database opens a units-on-hand popup; Enter "
+                      "saves, or it auto-saves and closes after 5 seconds; "
+                      "scanning the next UPC saves the current count and "
+                      "advances.")
+        else:
+            self._log("Audit inventory mode OFF — normal scanning.")
+        try:
+            self.scan_entry.focus_set()
+        except Exception:
+            pass
+
+    def _open_inventory_audit_popup(self, code: str, existing: dict) -> None:
+        popup = getattr(self, "_inventory_audit_popup", None)
+        if popup is not None:
+            popup.close_for_new_scan()
+            existing = self.db.get(code) or existing
+        try:
+            self._inventory_audit_popup = InventoryAuditDialog(self, code, existing)
+        except Exception as exc:
+            self._inventory_audit_popup = None
+            self._log(f"{code}: could not open audit inventory popup: {exc}")
 
     def _switch_db(self, label: str) -> None:
         """Open the labeled database.
@@ -1763,6 +2068,13 @@ class ScannerApp:
                       f"(possible mis-scan); recording anyway")
 
         existing = self.db.get(code)
+        if self.inventory_audit_mode:
+            if existing is None:
+                self._log(f"{code}: not in {self.label} — audit inventory "
+                          f"skipped (add it with Audit catalog mode first)")
+                return
+            self._open_inventory_audit_popup(code, existing)
+            return
         audit_new = False
         if self.audit_mode:
             if existing is not None:

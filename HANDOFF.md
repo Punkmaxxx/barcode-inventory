@@ -87,6 +87,29 @@
   (`state.auditMode`, `audit:true` in scan API; server returns
   `audit:{ignored:true}` without mutation or `audit:{added:true}` for new
   UPCs; mode persists across DB switch and offline outbox).
+- **Audit inventory mode** (2026-12-17) — second toolbar mode button
+  `Audit inventory` (`self.inventory_audit_mode`, `self.inventory_audit_btn`,
+  green active style text `Audit inventory: ON`, title suffix
+  `AUDIT INVENTORY`), mutually exclusive with `audit_mode` in
+  `_toggle_audit_mode` / `_toggle_inventory_audit_mode`.
+  `InventoryAuditDialog` is a non-blocking modal Toplevel (grab_set) querying
+  only `Units on hand` (prefilled current `quantity_on_hand`, selected); save
+  calls `InventoryDB.set_quantity(code, value)` (absolute stock) on Enter,
+  window close/Escape (auto-save valid value), or `AUTO_SAVE_MS=5000` timer.
+  Scanner-next handling inside the focused Entry: widget `<KeyPress>` tracks
+  rapid digit runs (<=80 ms gap, >=8 digits), snapshots the user's field value
+  before the first digit, restores it when the burst is detected, collects the
+  UPC, and on `<Return>` saves the current figure then calls
+  `_handle_code(next_code)` to open the next popup. `process_scan()` in
+  inventory mode skips unknown UPCs with a clear log and otherwise opens the
+  popup; mode persists across `_switch_db()`; title/button update accordingly.
+  Headless Xvfb test `test_audit_inventory_gui.py` verified Enter save, blank
+  validation, real 5s auto-save, scan-next advance, unknown skip, toolbar fit
+  (right edge 1008 < 1060), and mutual exclusivity. Web parity: `/inventory/`
+  has the green `Audit inventory: ON` button, `#inventoryAuditModal`
+  (prefilled input, 5s timer, burst-aware input keydown, PATCH absolute
+  `quantity_on_hand` via existing product PATCH with `op_id`, offline outbox,
+  unknown skip, mode persistence/exclusivity).
 - **Brand normalization** (2026-12-15) — `normalize_brand(value)` in
   inventory_db.py runs on imported `brand` inside `lookup_chain()` (never on
   manual edits). Rules: collapse/trim whitespace + NBSP; curly → straight

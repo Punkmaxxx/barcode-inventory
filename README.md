@@ -34,6 +34,15 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
   once as an unknown placeholder (qty 1) and queued for lookup like a normal
   scan. The mode stays ON across database switches/new databases, and the
   button (`Audit catalog: ON`) plus window title show the active state.
+- **Audit inventory mode (toolbar toggle)** — simplified stock-count flow:
+  scanning an item already in the current database opens a popup asking only
+  **Units on hand** (prefilled with current stock); Enter saves it as the new
+  absolute stock number, and if Enter isn't pressed the entered number is
+  auto-saved and the popup closes after **5 seconds**. Scanning the next UPC
+  auto-saves the current count and opens the next item's popup, so rapid aisle
+  counting doesn't lose figures. Unseen UPCs are skipped (use Audit catalog to
+  add them). Mutually exclusive with Audit catalog; stays ON across database
+  switches/new databases.
 - **Resilient lookups** — unknown/new UPCs are written into the database
   immediately as `lookup_status = not_found` with their quantity, then
   enriched when the online lookup finishes; nothing can be lost while
@@ -293,6 +302,19 @@ switch databases or create a new one, so you can walk aisle by aisle; new-UPC
 lookups keep finishing per database through the same per-database queue. The
 button turns highlighted (`Audit catalog: ON`) and the window title appends
 `AUDIT CATALOG` while active.
+
+**Audit inventory mode (GUI):** press **Audit inventory** on the toolbar (green
+`Audit inventory: ON`; window title appends `AUDIT INVENTORY`). Scanning a UPC
+that exists in the current database opens a simplified popup showing the
+product and a single field, **Units on hand**, prefilled with the current stock
+and selected. Press **Enter** to save the entered number as the new absolute
+stock (replacement, not an increment) and close. If Enter isn't pressed within
+**5 seconds**, the entered number is auto-saved and the popup closes. While the
+popup is focused, scanning the next UPC is detected as a scanner burst, saves
+the current figure first, closes the popup, and opens the next item's popup.
+Unknown UPCs are skipped with a log message (add them in Audit catalog mode).
+Audit inventory and Audit catalog are mutually exclusive and the mode persists
+across database switches/new databases.
 
 ## Database schema (`products` table, SQLite)
 
