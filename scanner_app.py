@@ -811,7 +811,6 @@ class ScannerApp:
         self.root = root
         self.registry = registry or DatabaseRegistry()
         self.category_reg = CategoryRegistry(base_dir=self.registry.base_dir)
-        self._generation = 0  # bumped on database switch; guards lookups
         if db_path is not None:
             self.db = self.registry.open_path(db_path)
             self.label = DatabaseRegistry.label_for_path(db_path)
@@ -821,12 +820,12 @@ class ScannerApp:
             self.db = self.registry.open(self.label)
         self.db_path = self.db.path
         self._results: queue.Queue = queue.Queue()
-        self._inflight: dict[str, int] = {}
-        # Single FIFO lookup queue: one worker looks scans up in the order
-        # they were scanned, so rapid scanning / a spotty connection can't
-        # drop a scan or overlap it with the next one.
+        # Per-database FIFO lookup queue: each job carries its database slug
+        # so switching/creating databases never cancels a pending backlog.
+        # Pending markers are also persisted in each database file
+        # (pending_lookups table) so an app restart resumes unfinished work.
         self._lookup_queue: queue.Queue = queue.Queue()
-        self._queued: set[str] = set()
+        self._pending_jobs: dict[str, dict[str, dict]] = {}
         self._buf: list[str] = []
         self._times: list[float] = []
         self._last_scan = (None, 0.0)
@@ -843,6 +842,7 @@ class ScannerApp:
         self._log("Scan with the barcode reader, or type/paste a UPC "
                   "and press Enter.")
         self.scan_entry.focus_set()
+        self._resume_pending_lookups()
 
     # ------------------------------------------------------------------
     # UI construction
@@ -1302,6 +1302,106 @@ class ScannerApp:
         self.show_selected_details()
 
     # ------------------------------------------------------------------
+    # Per-database lookup queue (persists across switches/new databases)
+    # ------------------------------------------------------------------
+    def _current_slug(self) -> str:
+        return slugify(self.label)
+
+    def _enqueue_lookup_job(self, db_slug: str, code: str) -> bool:
+        jobs = self._pending_jobs.get(db_slug)
+        if jobs is None:
+            jobs = {}
+            self._pending_jobs[db_slug] = jobs
+        if code in jobs:
+            return False
+        job = {"db": db_slug, "code": code, "cancelled": False}
+        jobs[code] = job
+        self._lookup_queue.put(job)
+        return True
+
+    def _remove_pending_job(self, db_slug: str, code: str, job=None) -> None:
+        jobs = self._pending_jobs.get(db_slug)
+        if not jobs:
+            return
+        current = jobs.get(code)
+        if current is None:
+            return
+        if job is not None and current is not job:
+            return
+        jobs.pop(code, None)
+        if not jobs:
+            self._pending_jobs.pop(db_slug, None)
+
+    def _cancel_pending_code(self, db_slug: str, code: str) -> None:
+        jobs = self._pending_jobs.get(db_slug)
+        if not jobs:
+            return
+        job = jobs.pop(code, None)
+        if isinstance(job, dict):
+            job["cancelled"] = True
+        if not jobs:
+            self._pending_jobs.pop(db_slug, None)
+
+    def _cancel_pending_database(self, db_slug: str) -> None:
+        jobs = self._pending_jobs.pop(db_slug, None) or {}
+        for job in jobs.values():
+            if isinstance(job, dict):
+                job["cancelled"] = True
+
+    def _rename_pending_database(self, old_slug: str, new_slug: str) -> None:
+        if old_slug == new_slug:
+            return
+        old_jobs = self._pending_jobs.pop(old_slug, None)
+        if not old_jobs:
+            return
+        new_jobs = self._pending_jobs.setdefault(new_slug, {})
+        for code, job in old_jobs.items():
+            if isinstance(job, dict):
+                job["db"] = new_slug
+            if code not in new_jobs:
+                new_jobs[code] = job
+
+    def _database_label_for_slug(self, db_slug: str) -> str:
+        if db_slug == self._current_slug():
+            return self.label
+        label = display_label(db_slug)
+        if self.registry.exists(label):
+            return label
+        return ""
+
+    def _resume_pending_lookups(self) -> None:
+        """Reload unfinished per-database lookup queues from the DB files."""
+        resumed = 0
+        labels = list(self.registry.list_labels())
+        cur_slug = self._current_slug()
+        if cur_slug not in {slugify(lbl) for lbl in labels}:
+            labels.append(self.label)
+        for label in labels:
+            db_slug = slugify(label)
+            close_after = False
+            if db_slug == cur_slug:
+                db = self.db
+            else:
+                if not self.registry.exists(label):
+                    continue
+                db = self.registry.open(label)
+                close_after = True
+            try:
+                for code in db.pending_lookups():
+                    if db.get(code) is None:
+                        db.dequeue_lookup(code)
+                        continue
+                    if self._enqueue_lookup_job(db_slug, code):
+                        resumed += 1
+            finally:
+                if close_after:
+                    db.close()
+        if resumed:
+            self._log(f"Resumed {resumed} pending product lookup"
+                      f"{'s' if resumed != 1 else ''} from saved queues.")
+        self._update_queue_status()
+
+    # ------------------------------------------------------------------
     # Labeled-database switching
     # ------------------------------------------------------------------
     def _refresh_db_choices(self) -> None:
@@ -1311,22 +1411,17 @@ class ScannerApp:
         self.db_combo.configure(values=labels)
 
     def _switch_db(self, label: str) -> None:
-        """Close the current database and open the labeled one."""
+        """Open the labeled database.
+
+        Pending lookups are queued per database and are NOT cancelled here:
+        the old database's backlog keeps finishing in the background while
+        the new database gets its own queue.
+        """
         new_label = display_label(slugify(label))
         if slugify(new_label) == slugify(self.label):
             self.db_var.set(self.label)
             return
         old_label = self.label
-        self._generation += 1  # invalidate in-flight lookup results
-        self._inflight.clear()
-        self._queued.clear()
-        self._results.queue.clear()
-        try:  # drop scans still waiting in the lookup queue
-            while True:
-                self._lookup_queue.get_nowait()
-        except queue.Empty:
-            pass
-        self._update_queue_status()
         self.db.close()
         self.db = self.registry.open(new_label)
         self.label = new_label
@@ -1337,6 +1432,7 @@ class ScannerApp:
         self.root.title(f"Barcode Inventory — {self.label}")
         self.search_var.set("")
         self.refresh_list()
+        self._update_queue_status()
         self._log(f"Switched from '{old_label}' to '{self.label}': {self.db_path}")
         self.scan_entry.focus_set()
 
@@ -1485,16 +1581,22 @@ class ScannerApp:
 
     def delete_database(self, label: str) -> tuple[bool, str]:
         """Delete a labeled database (switching away first if it is open)."""
-        if slugify(label) == slugify(self.label):
+        db_slug = slugify(label)
+        if db_slug == self._current_slug():
             self._switch_db(DEFAULT_DATABASE_LABEL)
         ok, message = self.registry.delete(label)
+        if ok:
+            self._cancel_pending_database(db_slug)
+            self._update_queue_status()
         self._refresh_db_choices()
         self._log(message)
         return ok, message
 
     def rename_database(self, old_label: str, new_label: str) -> tuple[bool, str]:
         """Rename a labeled database (reopening it if it is the open one)."""
-        was_current = slugify(old_label) == slugify(self.label)
+        old_slug = slugify(old_label)
+        new_slug = slugify(new_label)
+        was_current = old_slug == self._current_slug()
         if was_current:
             self.db.close()  # release the file before renaming it
         ok, message = self.registry.rename(old_label, new_label)
@@ -1502,9 +1604,11 @@ class ScannerApp:
             if was_current:
                 self.db = self.registry.open(old_label)
             return False, message
+        self._rename_pending_database(old_slug, new_slug)
         if was_current:
             self._switch_db(new_label)
         self._refresh_db_choices()
+        self._update_queue_status()
         self._log(message)
         return True, message
 
@@ -1519,8 +1623,10 @@ class ScannerApp:
         """Remove every product entry from a labeled database (keeps the DB)."""
         if not self.registry.exists(label):
             return False, 0
-        if slugify(label) == slugify(self.label):
+        db_slug = slugify(label)
+        if db_slug == self._current_slug():
             removed = self.db.clear_all()
+            self._cancel_pending_database(db_slug)
             self.refresh_list()
         else:
             db = self.registry.open(label)
@@ -1528,6 +1634,8 @@ class ScannerApp:
                 removed = db.clear_all()
             finally:
                 db.close()
+            self._cancel_pending_database(db_slug)
+        self._update_queue_status()
         self._log(f"Cleared entries in '{display_label(slugify(label))}' "
                   f"({removed} products removed).")
         return True, removed
@@ -1610,55 +1718,72 @@ class ScannerApp:
             self.refresh_list(prefer_code=code)
             return
 
-        # New / previously unknown code: queue the lookup in scan order.
-        self._inflight[code] = self._inflight.get(code, 0) + 1
-        if code in self._queued:
-            self._log(f"{code}: queued for lookup (x{self._inflight[code]} scans "
-                      f"pending, {self._lookup_queue.qsize()} waiting)")
-            self._update_queue_status()
-            return
-        self._queued.add(code)
-        self._lookup_queue.put((code, self._generation))
-        self._log(f"{code}: queued for lookup ({self._lookup_queue.qsize()} in queue)")
+        # Unknown/new: write the UPC + quantity into THIS database immediately
+        # (so nothing can ever disappear from the system), then queue the
+        # online lookup for this database.
+        rec = self.db.record_scan(code, {"lookup_status": "not_found"}, [], 1)
+        db_slug = self._current_slug()
+        self.db.queue_lookup(code)
+        already = code in self._pending_jobs.get(db_slug, {})
+        if already:
+            self._log(f"{code}: scan recorded ({self.label}, qty "
+                      f"{rec['quantity_on_hand']}) — lookup already queued")
+        else:
+            self._enqueue_lookup_job(db_slug, code)
+            self._log(f"{code}: scan recorded as unknown in {self.label} "
+                      f"(qty {rec['quantity_on_hand']}) — queued for lookup")
+        self.refresh_list(prefer_code=code)
         self._update_queue_status()
 
     def _update_queue_status(self) -> None:
-        """Show the lookup queue state in the header (hidden when idle)."""
-        pending = sum(self._inflight.values())
-        if pending:
-            waiting = self._lookup_queue.qsize()
-            self.queue_var.set(
-                f"Lookup queue: {waiting} waiting · {pending} scans pending")
-        else:
+        """Show the lookup queue state per database in the header."""
+        entries = []
+        current = self._current_slug()
+        for db_slug, jobs in list(self._pending_jobs.items()):
+            if not jobs:
+                continue
+            label = self.label if db_slug == current else display_label(db_slug)
+            entries.append((db_slug, label, len(jobs)))
+        if not entries:
             self.queue_var.set("")
+            return
+        entries.sort(key=lambda item: (item[0] != current, item[1].lower()))
+        total = sum(item[2] for item in entries)
+        if len(entries) == 1:
+            self.queue_var.set(f"Lookup queue: {entries[0][1]} — {total} pending")
+        else:
+            detail = " · ".join(f"{label} {count}" for _slug, label, count in entries)
+            self.queue_var.set(f"Lookup queue: {total} pending ({detail})")
 
     def _queue_worker(self) -> None:
-        """Single worker thread: look up queued scans strictly in scan order.
+        """Single worker thread: look up queued scans in FIFO order.
 
-        Linear provider fallback happens inside lookup_chain(). If a lookup
-        came back "not found" only because of network errors, it is retried
-        briefly (spotty connections recover); after the retries the scan is
-        saved as unknown so nothing is ever dropped.
+        Jobs carry their database slug and are never invalidated by a
+        database switch. Pending markers + placeholder product rows live in
+        each database's SQLite file, so work resumes after an app restart.
         """
         while True:
-            item = self._lookup_queue.get()
-            if item is None:
+            job = self._lookup_queue.get()
+            if job is None:
                 return
-            code, generation = item
-            if generation != self._generation:
+            if isinstance(job, dict) and job.get("cancelled"):
                 continue
+            code = job["code"] if isinstance(job, dict) else str(job)
             info, hits, had_error = self._run_lookup_chain(code)
             attempts = 1
             while (info.get("lookup_status") != "found" and had_error
-                   and attempts < 3 and generation == self._generation):
+                   and attempts < 3):
+                if isinstance(job, dict) and job.get("cancelled"):
+                    break
                 attempts += 1
                 time.sleep(0.8 * attempts)
                 info, hits, had_error = self._run_lookup_chain(code)
-            if generation == self._generation:
-                note = ""
-                if had_error and info.get("lookup_status") != "found":
-                    note = "network trouble during lookup"
-                self._results.put((code, info, hits, note, generation))
+            if isinstance(job, dict) and job.get("cancelled"):
+                continue
+            note = ""
+            if had_error and info.get("lookup_status") != "found":
+                note = "network trouble during lookup"
+            self._results.put((job, info, hits, note))
 
     @staticmethod
     def _run_lookup_chain(code: str) -> tuple[dict, list[str], bool]:
@@ -1667,17 +1792,58 @@ class ScannerApp:
         except Exception:
             return {"lookup_status": "not_found"}, [], True
 
+    def _apply_lookup_result(self, job: dict, info: dict, hits: list[str]):
+        """Write one lookup result to job['db'] (even if it is not current).
+
+        Returns (record_or_None, label). Quantity was already recorded at
+        scan time, so the result only enriches fields (delta 0).
+        """
+        db_slug = job.get("db") or ""
+        code = job.get("code") or ""
+        is_current = db_slug == self._current_slug()
+        if is_current:
+            db = self.db
+            label = self.label
+            close_after = False
+        else:
+            label = self._database_label_for_slug(db_slug)
+            if not label:
+                return None, ""
+            db = self.registry.open(label)
+            close_after = True
+        try:
+            row = db.get(code)
+            if row is None:
+                db.dequeue_lookup(code)
+                return None, label
+            if info.get("lookup_status") == "found":
+                rec = db.record_scan(code, info, hits, 0)
+            else:
+                rec = row
+            db.dequeue_lookup(code)
+            return rec, label
+        finally:
+            if close_after:
+                db.close()
+
     def _poll_results(self) -> None:
         try:
             while True:
-                code, info, hits, note, generation = self._results.get_nowait()
-                if generation != self._generation:
-                    # Database was switched mid-lookup; drop the result
-                    # rather than writing it into the wrong database.
+                job, info, hits, note = self._results.get_nowait()
+                if isinstance(job, dict) and job.get("cancelled"):
                     continue
-                delta = self._inflight.pop(code, 1)
-                self._queued.discard(code)
-                rec = self.db.record_scan(code, info, hits, delta)
+                code = job.get("code") if isinstance(job, dict) else str(job)
+                db_slug = job.get("db", "") if isinstance(job, dict) else ""
+                self._remove_pending_job(db_slug, code, job=job)
+                rec, label = self._apply_lookup_result(job, info, hits)
+                if rec is None:
+                    if label:
+                        self._log(f"[{label}] {code}: lookup finished but the "
+                                  f"product is no longer in the database — skipped")
+                    self._update_queue_status()
+                    continue
+                is_current = db_slug == self._current_slug()
+                prefix = "" if is_current else f"[{label}] "
                 if info.get("lookup_status") == "found":
                     bits = [rec["title"] or "(no title)"]
                     if rec["brand"]:
@@ -1688,14 +1854,15 @@ class ScannerApp:
                         bits.append(f"category: {rec['category']}")
                     if hits:
                         bits.append(f"via {hits[0]}")
-                    self._log(f"{code}  " + " · ".join(bits) +
+                    self._log(f"{prefix}{code}  " + " · ".join(bits) +
                               f"  [qty {rec['quantity_on_hand']}]")
                 else:
                     extra = f" ({note})" if note else ""
-                    self._log(f"{code}: no online match{extra} — saved as unknown "
-                              f"[qty {rec['quantity_on_hand']}] (re-scan later to "
-                              f"retry) · GS1: {gs1_verified_url(code)}")
-                self.refresh_list(prefer_code=code)
+                    self._log(f"{prefix}{code}: no online match{extra} — saved as "
+                              f"unknown [qty {rec['quantity_on_hand']}] (re-scan "
+                              f"later to retry) · GS1: {gs1_verified_url(code)}")
+                if is_current:
+                    self.refresh_list(prefer_code=code)
                 self._update_queue_status()
         except queue.Empty:
             pass
@@ -1722,18 +1889,20 @@ class ScannerApp:
             return
         if messagebox.askyesno("Delete product",
                                f"Delete {code} from the inventory database?"):
+            self._cancel_pending_code(self._current_slug(), code)
             self.db.delete(code)
             self._log(f"{code}: deleted")
             self.refresh_list()
+            self._update_queue_status()
 
     def _queue_refresh(self, code: str) -> None:
         """Queue a re-lookup for an existing row (quantity is not changed)."""
-        if code in self._inflight:
+        db_slug = self._current_slug()
+        if code in self._pending_jobs.get(db_slug, {}):
             self._log(f"{code}: lookup already queued or running")
             return
-        self._inflight[code] = 0  # refresh does not change quantity
-        self._queued.add(code)
-        self._lookup_queue.put((code, self._generation))
+        self.db.queue_lookup(code)
+        self._enqueue_lookup_job(db_slug, code)
         self._log(f"{code}: queued for refreshing product information...")
         self._update_queue_status()
 

@@ -18,7 +18,7 @@
 ## Current state (handoff snapshot)
 
 - Working tree clean on `main`; README/HANDOFF updated.
-- `python3 -m unittest test_inventory`: **75/75 tests pass**.
+- `python3 -m unittest test_inventory`: **76/76 tests pass**.
 - **Category inference on import** (2026-12-15) — `infer_category(raw_category,
   title, brand, description)` in inventory_db.py: exact preset match on the
   raw provider category (incl. per ">" segment) → rulebook scored across
@@ -67,7 +67,7 @@
   dropdown moves focus to the popdown list, so defer ~80ms and skip close
   while `ttk::combobox::PopdownWindow(...)` is mapped or focus is still the
   editor. Verified headlessly under Xvfb (real popdown post + item click)
-  and with a `gc.collect()` regression test; 75/75 tests pass; commits
+  and with a `gc.collect()` regression test; 76/76 tests pass; commits
   `0858353` / `58b9ca7` (web table inline `<select>`) / follow-up fix commit.
 - **Brand normalization** (2026-12-15) — `normalize_brand(value)` in
   inventory_db.py runs on imported `brand` inside `lookup_chain()` (never on
@@ -114,20 +114,38 @@
   `self._sort_col` / `self._sort_desc` so the sort survives scans, edits
   and searches. Heading text carries the ▲/▼ indicator via
   `_update_heading_indicators()`; selection is kept across a re-sort.
-- **Linear lookup chain + FIFO queue** (2026-12-15) — `inventory_db.lookup_chain()`
-  tries `PROVIDERS` in order (openfoodfacts → openbeautyfacts →
+- **Linear lookup chain + per-database persistent FIFO queue** (2026-12-17
+  field-test fix; chain 2026-12-15) — `inventory_db.lookup_chain()` tries
+  `PROVIDERS` in order (openfoodfacts → openbeautyfacts →
   openpetfoodfacts → openproductsfacts → upcitemdb → opengtindb →
   openlibrary) and the first hit wins; returns `(info, hits, had_error)`.
   Provider functions return `("found"|"not_found", fields)` and raise on
   network errors; the chain skips errors (had_error=True), stops early after
   two consecutive failures (connection down), and never waits on every host.
   The GUI runs lookups through a single `_queue_worker` thread consuming
-  `_lookup_queue` FIFO (`(code, generation)`): `_inflight` holds pending
-  scan counts per code, `_queued` tracks queued/processing codes, header
-  shows a queue status badge (`_update_queue_status`), retries up to 3
-  attempts when `had_error` and still not found (sleeps `0.8*attempts` s),
-  and drops stale queued/results on database switch via `_generation`.
+  `_lookup_queue`; jobs are dicts `{"db": slug, "code": UPC, "cancelled":
+  bool}` tracked in `self._pending_jobs[slug][code]`. **Every unknown/new
+  scan is persisted immediately** via `db.record_scan(code,
+  {"lookup_status": "not_found"}, [], 1)` + `db.queue_lookup(code)` so the
+  UPC + quantity are in the database before the lookup finishes; results
+  only enrich fields (`delta=0`) via `_apply_lookup_result(job, ...)`, which
+  routes by `job["db"]` and opens non-current databases briefly when
+  needed. `_switch_db()` no longer clears the queue / drops results (legacy
+  `_generation`, `_inflight`, `_queued` are gone): old-database backlogs
+  keep finishing while a new/other database starts its own queue.
+  `pending_lookups` in each DB persists queue markers;
+  `_resume_pending_lookups()` reloads unfinished jobs on startup; rename
+  migrates pending jobs + rewrites `job["db"]`; delete/clear cancel that
+  DB's jobs (`job["cancelled"]=True`) and delete/clear of a product removes
+  its pending marker. `_update_queue_status()` shows per-database counts
+  (`Lookup queue: Chips — 3 pending` or `Lookup queue: 4 pending (Chips 3 ·
+  New aisle 1)`). Retries up to 3 attempts when `had_error` and still not
+  found (sleeps `0.8*attempts` s); clean not-found stays unknown with qty;
+  repeat scan increments qty immediately but dedupes the queued job.
   `_queue_refresh()` handles Re-lookup (delta 0, quantity unchanged).
+  Verified headlessly via `test_queue_per_db_gui.py` (switch/new DB, restart
+  resume, rename/delete while pending) + `TestPendingLookupQueue` in
+  `test_inventory.py`.
 - **Editable product details** (2026-12-15) — double-clicking a row opens
   `DetailPopover` as an editable form: every editable column of the products
   table (`inventory_db.EDITABLE_FIELDS` — title, brand, manufacturer,

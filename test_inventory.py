@@ -973,5 +973,32 @@ class TestCategoryInference(unittest.TestCase):
             self.assertIn(ic("", title, ""), presets | {""})
 
 
+class TestPendingLookupQueue(DbTestCase):
+    def test_pending_lookup_queue_persists_and_cleans_up(self):
+        c1, c2 = "012000161155", "036000291452"
+        self.assertTrue(self.db.queue_lookup(c1))
+        self.assertFalse(self.db.queue_lookup(c1))  # idempotent
+        self.assertTrue(self.db.queue_lookup(c2))
+        self.assertEqual(self.db.pending_lookups(), [c1, c2])
+
+        # Survives closing/reopening the database file.
+        self.db.close()
+        self.db = InventoryDB(self.path)
+        self.assertEqual(self.db.pending_lookups(), [c1, c2])
+
+        self.assertTrue(self.db.dequeue_lookup(c1))
+        self.assertEqual(self.db.pending_lookups(), [c2])
+
+        # Deleting a product also removes its pending lookup marker.
+        self.db.record_scan(c2, {"lookup_status": "not_found"}, [], 1)
+        self.assertTrue(self.db.delete(c2))
+        self.assertEqual(self.db.pending_lookups(), [])
+
+        # clear_all wipes pending markers too.
+        self.db.queue_lookup(c1)
+        self.db.clear_all()
+        self.assertEqual(self.db.pending_lookups(), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

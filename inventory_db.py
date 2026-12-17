@@ -952,6 +952,14 @@ CREATE TABLE IF NOT EXISTS products (
 );
 """
 
+PENDING_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pending_lookups (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    upc       TEXT NOT NULL UNIQUE,
+    queued_at TEXT NOT NULL
+);
+"""
+
 TEXT_FIELDS = ("title", "brand", "manufacturer", "description", "category",
                "gpc_category", "size", "model", "color", "image_url",
                "currency", "serving_size", "allergens", "ingredients",
@@ -1242,6 +1250,7 @@ class InventoryDB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         with self._lock:
             self.conn.execute(SCHEMA)
+            self.conn.execute(PENDING_SCHEMA)
             self._migrate_columns()
             self.conn.commit()
 
@@ -1326,6 +1335,38 @@ class InventoryDB:
             self.conn.commit()
             return self.get(code) or {}
 
+    # -- persistent per-database lookup queue -----------------------------
+    def queue_lookup(self, code: str) -> bool:
+        """Mark a UPC as awaiting an online lookup (idempotent)."""
+        now = self._now()
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO pending_lookups (upc, queued_at) VALUES (?, ?)",
+                (code, now))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def dequeue_lookup(self, code: str) -> bool:
+        """Remove a UPC from this database's pending lookup queue."""
+        with self._lock:
+            cur = self.conn.execute(
+                "DELETE FROM pending_lookups WHERE upc = ?", (code,))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def pending_lookups(self) -> list[str]:
+        """UPCs waiting for lookup in this database, oldest first."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT upc FROM pending_lookups ORDER BY id").fetchall()
+        return [row["upc"] for row in rows]
+
+    def clear_pending_lookups(self) -> int:
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM pending_lookups")
+            self.conn.commit()
+            return max(0, cur.rowcount)
+
     def set_quantity(self, code: str, quantity: int) -> None:
         with self._lock:
             self.conn.execute(
@@ -1335,17 +1376,20 @@ class InventoryDB:
 
     def delete(self, code: str) -> bool:
         with self._lock:
+            self.conn.execute(
+                "DELETE FROM pending_lookups WHERE upc = ?", (code,))
             cur = self.conn.execute(
                 "DELETE FROM products WHERE upc = ?", (code,))
             self.conn.commit()
             return cur.rowcount > 0
 
     def clear_all(self) -> int:
-        """Delete every product row (the database itself is kept).
+        """Delete every product row + pending lookups (the database is kept).
 
         Returns the number of entries removed.
         """
         with self._lock:
+            self.conn.execute("DELETE FROM pending_lookups")
             cur = self.conn.execute("DELETE FROM products")
             self.conn.commit()
             return max(0, cur.rowcount)

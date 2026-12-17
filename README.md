@@ -28,12 +28,18 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
   the main table (or use the “Category for selected product” dropdown) to
   pick or clear a preset category and save immediately, without opening the
   product-details window.
-- **Resilient lookups** — unknown codes are stored with
-  `lookup_status = not_found` and can be re-looked-up later without losing
-  counts.
-- **Ordered lookup queue** — rapid scans are queued and looked up one at a
-  time in scan order; flaky connections get brief automatic retries, so a
-  scan is never dropped or overtaken by the next one.
+- **Resilient lookups** — unknown/new UPCs are written into the database
+  immediately as `lookup_status = not_found` with their quantity, then
+  enriched when the online lookup finishes; nothing can be lost while
+  offline or while switching databases, and unknown rows can be re-looked-up
+  later without losing counts.
+- **Per-database ordered lookup queue** — rapid scans are queued and looked up
+  one at a time in scan order; queues are kept per database and persisted in
+  each database file, so switching databases, creating a new database, or
+  restarting the app never drops a backlog — the old aisle's lookups keep
+  finishing in the background while the new aisle starts its own queue.
+  Flaky connections get brief automatic retries, so a scan is never dropped
+  or overtaken by the next one.
 - **Export** to CSV or JSON; search across UPC, title, brand and category.
 - **Offline unit tests** for validation, scanner-burst detection and DB
   behaviour.
@@ -139,8 +145,9 @@ Each label is its own SQLite file under `databases/`, named after the label:
   - delete the selected database — the confirmation dialog shows the
     product/unit counts before deleting.
   The `Default` database can be reordered, copied and cleared, but is
-  protected from rename and delete. A lookup already in flight when you
-  switch is dropped rather than written into the wrong database.
+  protected from rename and delete. Pending lookups are kept per database:
+  switching or creating a new database keeps the old database's queue
+  running and writes its results there — it never discards a scan.
 - **CLI**: pass `--label "Canned Goods"` to any command, or use the
   interactive `new` / `use` / `databases` commands.
 - `--db PATH` and `--label NAME` are mutually exclusive.
@@ -251,13 +258,21 @@ Re-scan the item later (or use **Re-lookup selected**) and the details fill
 in without losing your count.
 
 **Lookup queue (GUI):** lookups run in a single background worker, one
-scan at a time in the exact order they were scanned (FIFO). Scanning a batch
-of UPCs quickly just queues them — the header shows
-"Lookup queue: N waiting · M scans pending" until they are done. If the
-connection is spotty, a lookup that failed due to network errors is retried
-briefly (up to 3 attempts) before being saved as unknown; a clean "not
-found" from all sources is saved immediately. Scanning the same queued code
-again adds to its pending count instead of starting a second lookup.
+scan at a time in the exact order they were scanned (FIFO), with jobs tagged
+by database. Every unknown/new scan is saved immediately as an unknown row
+(UPC + quantity) and its lookup is queued — so the UPC is already in the
+database before the network answers. Queues are kept **per database** and
+stored in each `.db` file (`pending_lookups` table): switching to another
+database or creating a new one does **not** clear the backlog — the old
+database's lookups keep finishing and write into that old database while the
+new database gets its own queue, and pending lookups resume on restart. The
+header shows per-database progress, e.g. `Lookup queue: Chips — 3 pending` or
+`Lookup queue: 4 pending (Chips 3 · New aisle 1)`. If the connection is
+spotty, a lookup that failed due to network errors is retried briefly (up to
+3 attempts) before staying unknown; a clean "not found" from all sources is
+kept as an unknown row with its quantity. Scanning the same queued code
+again immediately increments its quantity instead of starting a second
+lookup.
 
 ## Database schema (`products` table, SQLite)
 
@@ -267,6 +282,10 @@ again adds to its pending count instead of starting a second lookup.
 `ingredients` · `nutriments` (JSON) · `lookup_status`
 (`found`/`not_found`) · `lookup_sources` · `quantity_on_hand` ·
 `last_scanned_at` · `created_at` · `updated_at`
+
+Each database also has an internal `pending_lookups` table (`id`, `upc`,
+`queued_at`) holding pending lookup markers so unfinished queues resume
+after switching databases or restarting the app.
 
 ## Project structure
 
