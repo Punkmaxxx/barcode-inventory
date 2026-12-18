@@ -21,7 +21,10 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
-- `python3 -m unittest test_inventory`: **101/101 tests pass**.
+- `python3 -m unittest test_inventory`: **101/101 tests pass** (and clean under
+  `-W error::ResourceWarning` since 2026-12-18, after closing unclosed
+  `HTTPError` response bodies in the provider 404 paths, `lookup_chain`'s
+  exception handler, and `cloud_sync.py` HTTP errors).
 - **Sync Data + toolbar layout + multi-user hardening** (2026-12-17) —
   desktop toolbar now keeps database selector / `+ New database` /
   `Edit databases…` / **Sync Data** on the top row; `Audit catalog` and

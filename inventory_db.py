@@ -711,6 +711,7 @@ def make_off_provider(host: str):
             data = _fetch_json(url)
         except urllib.error.HTTPError as exc:
             if exc.code == 404:  # not found (or another Open * Facts type)
+                exc.close()
                 return "not_found", {}
             raise
         if data.get("status") != 1:
@@ -725,6 +726,7 @@ def provider_upcitemdb(code: str) -> tuple[str, dict]:
         data = _fetch_json(UPCITEMDB_URL.format(code=code))
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
+            exc.close()
             return "not_found", {}
         raise
     items = data.get("items") or []
@@ -800,6 +802,7 @@ def provider_openlibrary(code: str) -> tuple[str, dict]:
         data = _fetch_json(url)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
+            exc.close()
             return "not_found", {}
         raise
     if not isinstance(data, dict) or data.get("error") or not data.get("title"):
@@ -856,7 +859,15 @@ def lookup_chain(code: str) -> tuple[dict, list[str], bool]:
     for name, provider in PROVIDERS:
         try:
             status, fields = provider(code)
-        except Exception:
+        except Exception as exc:
+            # HTTPError carries an open response body; close it so sockets/
+            # temp files aren't left for the GC (Python 3.14 ResourceWarning).
+            close = getattr(exc, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
             had_error = True
             error_streak += 1
             if error_streak >= 2:

@@ -171,14 +171,20 @@ def _request_json(cfg: CloudConfig, path: str, method: str = "GET",
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
         detail = ""
+        parsed = None
         try:
             body = exc.read().decode("utf-8", "replace")
             parsed = json.loads(body)
             detail = parsed.get("message") or parsed.get("error") or ""
         except Exception:
             pass
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
         err = CloudSyncError(f"Cloud request failed (HTTP {exc.code})"
-                             + (f": {detail}" if detail else ""), exc.code, parsed if 'parsed' in locals() else None)
+                             + (f": {detail}" if detail else ""), exc.code, parsed)
         if exc.code == 409 and isinstance(err.data, dict) and err.data.get("error") == "conflict":
             raise CloudConflictError(err.data) from None
         raise err from None
