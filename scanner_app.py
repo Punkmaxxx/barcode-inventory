@@ -28,6 +28,7 @@ import queue
 import threading
 import time
 import urllib.request
+import urllib.parse
 import webbrowser
 from datetime import datetime
 from pathlib import Path
@@ -1267,6 +1268,112 @@ class SyncDataDialog(tk.Toplevel):
         self.app._reopen_db_after_sync()
 
 
+# ── Live Mode conflict dialog + mirror DB wrapper ─────────────────────
+
+class LiveConflictDialog(tk.Toplevel):
+    """Alert + two choices when a cloud item changed on another device."""
+
+    def __init__(self, app, data: dict):
+        super().__init__(app.root)
+        self.app = app
+        self.choice = "keep"
+        self.data = data or {}
+        self._closed = False
+        self.title("Item changed elsewhere")
+        self.configure(bg=MAC["card"])
+        self.transient(app.root)
+        self.resizable(False, False)
+        outer = tk.Frame(self, bg=MAC["card"], padx=22, pady=16)
+        outer.pack(fill="both", expand=True)
+        tk.Label(outer, text="⚠ This item is being edited/added elsewhere",
+                 font=MAC["font"] + (13, "bold"), fg=MAC["orange"],
+                 bg=MAC["card"], anchor="w").pack(fill="x")
+        msg = self.data.get("message") or "This item was changed on another device."
+        tk.Label(outer, text=msg, font=MAC["font"] + (11,),
+                 fg=MAC["text"], bg=MAC["card"], anchor="w",
+                 wraplength=520, justify="left").pack(fill="x", pady=(6, 4))
+        c = self.data.get("conflict") or {}
+        prod = self.data.get("product") or self.data.get("entry") or {}
+        bits = []
+        if prod.get("title"):
+            bits.append(str(prod.get("title")))
+        if prod.get("upc") or c.get("upc"):
+            bits.append(f"UPC {prod.get('upc') or c.get('upc')}")
+        if prod.get("id"):
+            bits.append(f"entry #{prod.get('id')}")
+        if prod.get("expiration_date"):
+            bits.append(f"expires {prod.get('expiration_date')} · qty {prod.get('quantity')}")
+        if prod.get("quantity_on_hand") is not None:
+            bits.append(f"current qty {prod.get('quantity_on_hand')}")
+        if c.get("updated_by"):
+            bits.append(f"last changed by {c.get('updated_by')}")
+        if c.get("expected_rev") is not None and c.get("current_rev") is not None:
+            bits.append(f"rev {c.get('expected_rev')} → {c.get('current_rev')}")
+        tk.Label(outer, text=" · ".join(bits), font=MAC["font"] + (10,),
+                 fg=MAC["secondary"], bg=MAC["card"], anchor="w",
+                 wraplength=520, justify="left").pack(fill="x", pady=(0, 10))
+        tk.Label(outer,
+                 text="Keep existing/conflicting data discards your change and adopts the "
+                      "other device's data. Force this add/edit overwrites with your change.",
+                 font=MAC["font"] + (10,), fg=MAC["secondary"], bg=MAC["card"],
+                 anchor="w", wraplength=520, justify="left").pack(fill="x", pady=(0, 10))
+        btns = tk.Frame(outer, bg=MAC["card"])
+        btns.pack(fill="x")
+        keep_btn = tk.Button(btns, text="Keep existing data", command=lambda: self._pick("keep"),
+                             font=MAC["font"] + (11,), bg=MAC["separator"], fg=MAC["text"],
+                             relief="flat", borderwidth=0, padx=14, pady=5, cursor="hand2")
+        keep_btn.pack(side="right", padx=(8, 0))
+        force_btn = tk.Button(btns, text="Force this add/edit", command=lambda: self._pick("force"),
+                              font=MAC["font"] + (11, "bold"), bg=MAC["orange"], fg="white",
+                              relief="flat", borderwidth=0, padx=14, pady=5, cursor="hand2")
+        force_btn.pack(side="right")
+        self.bind("<Escape>", lambda e: self._pick("keep"))
+        self.protocol("WM_DELETE_WINDOW", lambda: self._pick("keep"))
+        self.update_idletasks()
+        try:
+            x = app.root.winfo_rootx() + max(0, (app.root.winfo_width() - self.winfo_reqwidth()) // 2)
+            y = app.root.winfo_rooty() + max(0, (app.root.winfo_height() - self.winfo_reqheight()) // 3)
+            self.geometry(f"+{x}+{y}")
+        except tk.TclError:
+            pass
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self.after(20, keep_btn.focus_set)
+
+    def _pick(self, choice: str) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.choice = choice
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+
+
+class LiveInventoryDB(InventoryDB):
+    """SQLite mirror database whose mutations go through the cloud API."""
+
+    def __init__(self, path: str, app):
+        super().__init__(path)
+        self.app = app
+
+    def update_fields(self, code, fields):
+        return self.app._live_update_fields(code, fields)
+
+    def set_quantity(self, code, quantity):
+        return self.app._live_set_quantity(code, quantity)
+
+    def delete(self, code):
+        return self.app._live_delete_product(code)
+
+
 # ── Main app ─────────────────────────────────────────────────────────
 
 class ScannerApp:
@@ -1297,14 +1404,30 @@ class ScannerApp:
         self.inventory_audit_mode: bool = False
         self._inventory_audit_popup = None
         self._sync_data_dialog = None
+        self.live_mode: bool = False
+        self._local_registry = self.registry
+        self._live_registry = None
+        self._live_cfg = None
+        self._live_q: queue.Queue = queue.Queue()
+        self._live_results: queue.Queue = queue.Queue()
+        self._live_paused = threading.Event()
+        self._live_paused.set()
+        self._live_pending = 0
+        self._live_resolving = False
+        self._live_refreshing = False
+        self._live_refresh_id = None
         self._sort_col: str | None = None
         self._sort_desc: bool = False
         self._build_ui()
         self._style_audit_button()
+        self._style_live_button()
         self.root.bind_all("<Key>", self._on_global_key)
         self.root.after(120, self._poll_results)
+        self.root.after(100, self._poll_live_results)
         threading.Thread(target=self._queue_worker, daemon=True,
                          name="lookup-queue").start()
+        threading.Thread(target=self._live_worker, daemon=True,
+                         name="live-mode-worker").start()
         self._refresh_db_choices()
         self.refresh_list()
         self._log(f"Ready. Database '{self.label}': {self.db_path}")
@@ -1360,34 +1483,42 @@ class ScannerApp:
         self.db_combo.pack(side="left", padx=(6, 4))
         self.db_combo.bind("<<ComboboxSelected>>", self._on_db_select)
 
-        new_db_btn = tk.Button(toolbar, text="+ New database",
+        self.new_db_btn = tk.Button(toolbar, text="+ New database",
                                command=self._new_database_ui,
                                font=MAC["font"] + (11,),
                                bg=MAC["card"], fg=MAC["accent"],
                                relief="flat", borderwidth=0,
                                padx=8, pady=2, cursor="hand2")
-        new_db_btn.pack(side="left", padx=(4, 4))
-        new_db_btn.bind("<Enter>", lambda e: new_db_btn.configure(bg=MAC["separator"]))
-        new_db_btn.bind("<Leave>", lambda e: new_db_btn.configure(bg=MAC["card"]))
+        self.new_db_btn.pack(side="left", padx=(4, 4))
+        self.new_db_btn.bind("<Enter>", lambda e: self.new_db_btn.configure(bg=MAC["separator"]))
+        self.new_db_btn.bind("<Leave>", lambda e: self.new_db_btn.configure(bg=MAC["card"]))
 
-        edit_db_btn = tk.Button(toolbar, text="Edit databases…",
+        self.edit_db_btn = tk.Button(toolbar, text="Edit databases…",
                                 command=self._edit_databases_ui,
                                 font=MAC["font"] + (11,),
                                 bg=MAC["card"], fg=MAC["text"],
                                 relief="flat", borderwidth=0,
                                 padx=8, pady=2, cursor="hand2")
-        edit_db_btn.pack(side="left", padx=(0, 4))
-        edit_db_btn.bind("<Enter>", lambda e: edit_db_btn.configure(bg=MAC["separator"]))
-        edit_db_btn.bind("<Leave>", lambda e: edit_db_btn.configure(bg=MAC["card"]))
+        self.edit_db_btn.pack(side="left", padx=(0, 4))
+        self.edit_db_btn.bind("<Enter>", lambda e: self.edit_db_btn.configure(bg=MAC["separator"]))
+        self.edit_db_btn.bind("<Leave>", lambda e: self.edit_db_btn.configure(bg=MAC["card"]))
 
         self.sync_btn = tk.Button(toolbar, text="Sync Data", command=self._open_sync_data_ui,
                                   font=MAC["font"] + (11, "bold"),
                                   bg=MAC["card"], fg=MAC["accent"],
                                   relief="flat", borderwidth=0,
                                   padx=10, pady=2, cursor="hand2")
-        self.sync_btn.pack(side="left", padx=(0, 14))
+        self.sync_btn.pack(side="left", padx=(0, 10))
         self.sync_btn.bind("<Enter>", lambda e: self.sync_btn.configure(bg=MAC["separator"]))
         self.sync_btn.bind("<Leave>", lambda e: self.sync_btn.configure(bg=MAC["card"]))
+        self.live_btn = tk.Button(toolbar, text="Live Mode", command=self._toggle_live_mode,
+                                  font=MAC["font"] + (11, "bold"),
+                                  bg=MAC["card"], fg=MAC["green"],
+                                  relief="flat", borderwidth=0,
+                                  padx=10, pady=2, cursor="hand2")
+        self.live_btn.pack(side="left", padx=(0, 12))
+        self.live_btn.bind("<Enter>", self._on_live_btn_enter)
+        self.live_btn.bind("<Leave>", self._on_live_btn_leave)
 
         # Action buttons
         actions = [
@@ -1487,16 +1618,16 @@ class ScannerApp:
                  text="(UPC, product, brand, category)",
                  font=MAC["font"] + (10,), fg=MAC["tertiary"],
                  bg=MAC["bg"]).pack(side="left", padx=(6, 0))
-        add_cat_btn = tk.Button(search_row, text="＋ Add category",
+        self.add_cat_btn = tk.Button(search_row, text="＋ Add category",
                                 command=self._add_category_ui,
                                 font=MAC["font"] + (11,),
                                 bg=MAC["card"], fg=MAC["accent"],
                                 relief="flat", borderwidth=0,
                                 padx=10, pady=2, cursor="hand2")
-        add_cat_btn.pack(side="right")
-        add_cat_btn.bind("<Enter>", lambda e: add_cat_btn.configure(
+        self.add_cat_btn.pack(side="right")
+        self.add_cat_btn.bind("<Enter>", lambda e: self.add_cat_btn.configure(
             bg=MAC["separator"]))
-        add_cat_btn.bind("<Leave>", lambda e: add_cat_btn.configure(
+        self.add_cat_btn.bind("<Leave>", lambda e: self.add_cat_btn.configure(
             bg=MAC["card"]))
 
         # ── Quick category edit row ──
@@ -1816,7 +1947,9 @@ class ScannerApp:
             self._pending_jobs[db_slug] = jobs
         if code in jobs:
             return False
-        job = {"db": db_slug, "code": code, "cancelled": False}
+        job = {"db": db_slug, "code": code, "cancelled": False,
+               "base_dir": str(self.registry.base_dir),
+               "label": self.label if db_slug == self._current_slug() else display_label(db_slug)}
         jobs[code] = job
         self._lookup_queue.put(job)
         return True
@@ -1913,12 +2046,28 @@ class ScannerApp:
         self.db_combo.configure(values=labels)
 
     def _update_window_title(self) -> None:
-        suffix = ""
+        suffix = "  ·  LIVE MODE" if self.live_mode else ""
         if self.audit_mode:
-            suffix = "  ·  AUDIT CATALOG"
+            suffix += "  ·  AUDIT CATALOG"
         elif self.inventory_audit_mode:
-            suffix = "  ·  AUDIT INVENTORY"
+            suffix += "  ·  AUDIT INVENTORY"
         self.root.title(f"Barcode Inventory — {self.label}{suffix}")
+
+    def _style_live_button(self) -> None:
+        if not hasattr(self, "live_btn"):
+            return
+        if self.live_mode:
+            self.live_btn.configure(text="Live Mode: ON", bg=MAC["green"], fg="white")
+        else:
+            self.live_btn.configure(text="Live Mode", bg=MAC["card"], fg=MAC["green"])
+
+    def _on_live_btn_enter(self, event=None) -> None:
+        if hasattr(self, "live_btn"):
+            self.live_btn.configure(bg="#2FB350" if self.live_mode else MAC["separator"])
+
+    def _on_live_btn_leave(self, event=None) -> None:
+        if hasattr(self, "live_btn"):
+            self.live_btn.configure(bg=MAC["green"] if self.live_mode else MAC["card"])
 
     def _style_audit_button(self) -> None:
         if hasattr(self, "audit_btn"):
@@ -2014,6 +2163,9 @@ class ScannerApp:
             self._log(f"{code}: could not open audit inventory popup: {exc}")
 
     def _open_sync_data_ui(self) -> None:
+        if self.live_mode:
+            self._log("Sync Data is unavailable in Live Mode — Live Mode already mirrors the cloud database; exit Live Mode to use manual Sync Data.")
+            return
         existing = getattr(self, "_sync_data_dialog", None)
         if existing is not None:
             try:
@@ -2052,7 +2204,7 @@ class ScannerApp:
         if label is None:
             label = "Default" if "Default" in labels else (labels[0] if labels else "Default")
         self.label = label
-        self.db = self.registry.open(label)
+        self.db = self._open_label_db(label)
         self.db_path = self.db.path
         self.db_var.set(self.label)
         self.header_db_var.set(self.label)
@@ -2063,6 +2215,479 @@ class ScannerApp:
         self._update_queue_status()
         try:
             self.scan_entry.focus_set()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Live Mode (desktop as a cloud-database client)
+    # ------------------------------------------------------------------
+    def _open_label_db(self, label: str):
+        if self.live_mode:
+            path = self.registry.path_for(label)
+            return LiveInventoryDB(str(path), self)
+        return self.registry.open(label)
+
+    def _live_op_id(self, prefix: str = "desk") -> str:
+        return f"{prefix}_{time.time_ns()}_{int(time.monotonic() * 1000) % 100000}"
+
+    def _schedule_live_refresh(self, delay_ms: int = 30000) -> None:
+        if not self.live_mode:
+            return
+        if self._live_refresh_id:
+            try:
+                self.root.after_cancel(self._live_refresh_id)
+            except Exception:
+                pass
+            self._live_refresh_id = None
+        try:
+            self._live_refresh_id = self.root.after(max(500, int(delay_ms)), self._start_live_refresh)
+        except Exception:
+            self._live_refresh_id = None
+
+    def _start_live_refresh(self) -> None:
+        self._live_refresh_id = None
+        if not self.live_mode or self._live_refreshing:
+            if self.live_mode and not self._live_refreshing:
+                self._schedule_live_refresh(30000)
+            return
+        try:
+            modal_open = (self.root.grab_current() is not None or
+                          self._inventory_audit_popup is not None or
+                          self._sync_data_dialog is not None or
+                          self._live_resolving)
+        except Exception:
+            modal_open = True
+        if modal_open:
+            self._schedule_live_refresh(5000)
+            return
+        self._live_refreshing = True
+        reg = self._live_registry
+        cfg = self._live_cfg
+
+        def work():
+            try:
+                res = cloud_sync.live_refresh_mirror(reg, cfg)
+                err = None
+            except Exception as exc:
+                res = None
+                err = str(exc)
+            self._live_results.put(("refresh", res, err))
+
+        threading.Thread(target=work, daemon=True, name="live-refresh").start()
+
+    def _live_worker(self) -> None:
+        while True:
+            item = self._live_q.get()
+            if item is None:
+                return
+            self._live_paused.wait()
+            if item.get("cancelled"):
+                continue
+            cfg = item.get("cfg") or self._live_cfg
+            if cfg is None:
+                self._live_results.put(("scan", item, None,
+                                        cloud_sync.CloudSyncError("Cloud settings missing.")))
+                continue
+            payload = {
+                "db": item["db"], "upc": item["code"], "quantity_delta": 1,
+                "audit": bool(item.get("audit")),
+                "base_rev": int(item.get("base_rev") or 0),
+                "op_id": item["op_id"],
+            }
+            if item.get("force"):
+                payload["force"] = True
+            data = None
+            err = None
+            for attempt in range(3):
+                try:
+                    data = cloud_sync.live_request(cfg, "POST", "/api/inventory/scan",
+                                                   payload, timeout=20)
+                    err = None
+                    break
+                except cloud_sync.CloudConflictError as exc:
+                    err = exc
+                    break
+                except cloud_sync.CloudSyncError as exc:
+                    err = exc
+                    if exc.status or attempt == 2:
+                        break
+                    time.sleep(1.0 + attempt)
+            self._live_results.put(("scan", item, data, err))
+
+    def _live_show_conflict(self, data: dict) -> str:
+        dlg = LiveConflictDialog(self, data)
+        try:
+            self.root.wait_window(dlg)
+        except tk.TclError:
+            return "keep"
+        return dlg.choice
+
+    def _mirror_import(self, db_slug: str, rec: dict) -> None:
+        if not rec or not rec.get("upc"):
+            return
+        if self.live_mode and slugify(self.label) == db_slug:
+            try:
+                InventoryDB.import_product(self.db, rec, overwrite=True)
+            except Exception:
+                pass
+        else:
+            try:
+                path = self._live_registry.base_dir / f"{db_slug}.db"
+                db = InventoryDB(str(path))
+                try:
+                    db.import_product(rec, overwrite=True)
+                finally:
+                    db.close()
+            except Exception:
+                pass
+
+    def _live_update_fields(self, code: str, fields: dict):
+        cfg = self._live_cfg
+        slug = self._current_slug()
+        row = self.db.get(code) or {}
+        base_rev = int(row.get("rev") or 0)
+        path = (f"/api/inventory/products/{urllib.parse.quote(code, safe='')}"
+                f"?db={urllib.parse.quote(slug, safe='')}")
+        for attempt in range(2):
+            payload = dict(fields)
+            payload["op_id"] = self._live_op_id("edit")
+            payload["base_rev"] = base_rev
+            if attempt == 1:
+                payload["force"] = True
+            try:
+                data = cloud_sync.live_request(cfg, "PATCH", path, payload, timeout=20)
+            except cloud_sync.CloudConflictError as exc:
+                self._live_resolving = True
+                choice = self._live_show_conflict(exc.data)
+                self._live_resolving = False
+                if choice == "force":
+                    base_rev = int((exc.data.get("conflict") or {}).get("current_rev") or 0)
+                    continue
+                prod = (exc.data or {}).get("product") or {}
+                if prod:
+                    self._mirror_import(slug, prod)
+                who = ((exc.data or {}).get("conflict") or {}).get("updated_by") or "another device"
+                self._log(f"Live Mode: kept existing data for {code} (changed by {who})")
+                return self.db.get(code) or prod
+            except cloud_sync.CloudSyncError as exc:
+                self._log(f"Live Mode edit failed for {code}: {exc}")
+                return row
+            prod = data.get("product") or {}
+            if prod:
+                self._mirror_import(slug, prod)
+            self._log(f"{code}: live edit saved" +
+                      (f" (by {prod.get('updated_by')})" if prod.get("updated_by") else "") +
+                      (" [forced]" if attempt == 1 else ""))
+            return prod
+        return row
+
+    def _live_set_quantity(self, code: str, quantity: int):
+        return self._live_update_fields(code, {"quantity_on_hand": int(quantity)})
+
+    def _live_delete_product(self, code: str):
+        cfg = self._live_cfg
+        slug = self._current_slug()
+        row = self.db.get(code) or {}
+        base_rev = int(row.get("rev") or 0)
+        path = (f"/api/inventory/products/{urllib.parse.quote(code, safe='')}"
+                f"?db={urllib.parse.quote(slug, safe='')}")
+        for attempt in range(2):
+            payload = {"db": slug, "op_id": self._live_op_id("del"),
+                       "base_rev": base_rev}
+            if attempt == 1:
+                payload["force"] = True
+            try:
+                cloud_sync.live_request(cfg, "DELETE", path, payload, timeout=20)
+            except cloud_sync.CloudConflictError as exc:
+                self._live_resolving = True
+                choice = self._live_show_conflict(exc.data)
+                self._live_resolving = False
+                if choice == "force":
+                    base_rev = int((exc.data.get("conflict") or {}).get("current_rev") or 0)
+                    continue
+                prod = (exc.data or {}).get("product") or {}
+                if prod:
+                    self._mirror_import(slug, prod)
+                self._log(f"Live Mode: delete cancelled for {code} — kept existing data")
+                return False
+            except cloud_sync.CloudSyncError as exc:
+                self._log(f"Live Mode delete failed for {code}: {exc}")
+                return False
+            try:
+                InventoryDB.delete(self.db, code)
+            except Exception:
+                pass
+            self._log(f"{code}: deleted live (cloud)" + (" [forced]" if attempt == 1 else ""))
+            return True
+        return False
+
+    def _live_relookup(self, code: str) -> None:
+        slug = self._current_slug()
+        try:
+            data = cloud_sync.live_request(self._live_cfg, "POST", "/api/inventory/relookup", {
+                "db": slug, "upc": code, "op_id": self._live_op_id("relookup"),
+            }, timeout=30)
+        except cloud_sync.CloudSyncError as exc:
+            self._log(f"{code}: live re-lookup failed: {exc}")
+            return
+        prod = data.get("product") or {}
+        if prod:
+            self._mirror_import(slug, prod)
+        self.refresh_list(prefer_code=code)
+        check = data.get("lookup") or {}
+        if check.get("found"):
+            self._log(f"{code}: live re-lookup found via {check.get('source') or 'online'}")
+        else:
+            self._log(f"{code}: live re-lookup found no new match")
+
+    def _live_process_scan(self, code: str) -> None:
+        existing = self.db.get(code)
+        if self.inventory_audit_mode:
+            if existing is None:
+                self._log(f"{code}: not in {self.label} — audit inventory "
+                          f"skipped (add it with Audit catalog mode first)")
+                return
+            self._open_inventory_audit_popup(code, existing)
+            return
+        if self.audit_mode and existing is not None:
+            self._log(f"{code}: already in {self.label} — audit catalog "
+                      f"ignored (qty unchanged: {existing['quantity_on_hand']})")
+            return
+        item = {
+            "code": code, "db": self._current_slug(), "audit": bool(self.audit_mode),
+            "base_rev": int(existing.get("rev") or 0) if existing else 0,
+            "op_id": self._live_op_id("scan"), "cfg": self._live_cfg,
+            "label": self.label,
+        }
+        self._live_pending += 1
+        self._live_q.put(item)
+        self._update_queue_status()
+
+    def _poll_live_results(self) -> None:
+        try:
+            if self._live_resolving:
+                self.root.after(150, self._poll_live_results)
+                return
+            try:
+                while True:
+                    ev = self._live_results.get_nowait()
+                    self._handle_live_event(ev)
+            except queue.Empty:
+                pass
+            self.root.after(100, self._poll_live_results)
+        except tk.TclError:
+            return
+
+    def _handle_live_event(self, ev) -> None:
+        kind = ev[0]
+        if kind == "refresh":
+            res, err = ev[1], ev[2]
+            self._live_refreshing = False
+            if not self.live_mode:
+                return
+            if err:
+                self._log(f"Live refresh failed: {err}")
+                self._schedule_live_refresh(15000)
+                return
+            self._refresh_db_choices()
+            labels = list(self.registry.list_labels())
+            if self.label not in labels:
+                old_slug = slugify(self.label)
+                pick = next((l for l in labels if slugify(l) == old_slug), None) or                     ("Default" if "Default" in labels else (labels[0] if labels else "Default"))
+                self._reopen_db_after_sync(preferred=pick)
+            else:
+                self.category_reg = CategoryRegistry(base_dir=self.registry.base_dir)
+                self._refresh_table_category_choices()
+                self.refresh_list()
+            self._update_queue_status()
+            changed = (res or {}).get("changed", 0)
+            if changed:
+                self._log(f"Live refresh: {changed} cloud row(s) synced ({(res or {}).get('databases', 0)} databases)")
+            self._schedule_live_refresh(30000)
+            return
+        if kind == "scan":
+            item, data, err = ev[1], ev[2], ev[3]
+            slug = item["db"]
+            is_current = slugify(self.label) == slug
+            if isinstance(err, cloud_sync.CloudConflictError):
+                self._live_paused.clear()
+                self._live_resolving = True
+                choice = self._live_show_conflict(err.data)
+                self._live_resolving = False
+                conflict = (err.data or {}).get("conflict") or {}
+                if choice == "force":
+                    retry = dict(item)
+                    retry["base_rev"] = int(conflict.get("current_rev") or 0)
+                    retry["force"] = True
+                    retry["op_id"] = self._live_op_id("scan")
+                    self._live_q.put(retry)
+                    self._log(f"{item['code']}: conflict — forcing live add/edit (rev {conflict.get('current_rev')})")
+                else:
+                    prod = (err.data or {}).get("product") or {}
+                    if prod:
+                        self._mirror_import(slug, prod)
+                    self._live_pending = max(0, self._live_pending - 1)
+                    who = conflict.get("updated_by") or "another device"
+                    self._log(f"{item['code']}: conflict — kept existing/conflicting data from {who}; scan not applied")
+                    if is_current:
+                        self.refresh_list(prefer_code=item["code"])
+                self._live_paused.set()
+                self._update_queue_status()
+                return
+            self._live_paused.set()
+            if err:
+                self._live_pending = max(0, self._live_pending - 1)
+                self._log(f"Live Mode scan failed for {item['code']}: {err} — not saved!")
+                try:
+                    self.root.bell()
+                except Exception:
+                    pass
+                self._update_queue_status()
+                return
+            self._live_pending = max(0, self._live_pending - 1)
+            product = data.get("product") or {}
+            audit_ignored = bool(data.get("audit") and data["audit"].get("ignored"))
+            if audit_ignored:
+                if product:
+                    self._mirror_import(slug, product)
+                self._log(f"{item['code']}: live audit — already in {item.get('label', slug)} (ignored, qty unchanged)")
+            else:
+                if product:
+                    self._mirror_import(slug, product)
+                msg = (f"{item['code']}  {product.get('title') or '(no title)'}  "
+                       f"[live qty {product.get('quantity_on_hand')}]")
+                if data.get("audit") and data["audit"].get("added"):
+                    msg = "Live audit: new UPC added — " + msg
+                if data.get("audit") and data["audit"].get("forced"):
+                    msg += " (forced)"
+                if data.get("lookup", {}).get("queued"):
+                    msg += " · lookup queued"
+                    self._schedule_live_refresh(3500)
+                self._log(msg)
+                if is_current:
+                    self.refresh_list(prefer_code=item["code"])
+            self._update_queue_status()
+
+    def _toggle_live_mode(self) -> None:
+        if not self.live_mode:
+            cfg = cloud_sync.load_cloud_config()
+            if not cfg.configured:
+                self._log("Live Mode needs cloud settings — open Sync Data, enter the URL + token, then try again.")
+                return
+            try:
+                export = cloud_sync.export_cloud_inventory(cfg)
+            except Exception as exc:
+                self._log(f"Live Mode could not reach the cloud database: {exc}")
+                return
+            live_reg = DatabaseRegistry(base_dir=self.registry.base_dir / "live-mirror")
+            try:
+                cloud_sync.live_refresh_mirror(live_reg, cfg, export)
+            except Exception as exc:
+                self._log(f"Live Mode mirror setup failed: {exc}")
+                return
+            old_slug = self._current_slug()
+            self._local_registry = self.registry
+            self._live_registry = live_reg
+            self._live_cfg = cfg
+            self.live_mode = True
+            try:
+                self.db.close()
+            except Exception:
+                pass
+            self.registry = live_reg
+            self.category_reg = CategoryRegistry(base_dir=live_reg.base_dir)
+            labels = list(live_reg.list_labels())
+            pick = next((l for l in labels if slugify(l) == old_slug), None) or \
+                ("Default" if "Default" in labels else (labels[0] if labels else "Default"))
+            self.label = pick
+            self.db = self._open_label_db(pick)
+            self.db_path = self.db.path
+            self.db_var.set(self.label)
+            self.header_db_var.set(self.label)
+            self._refresh_db_choices()
+            self._refresh_table_category_choices()
+            self._update_window_title()
+            self.refresh_list()
+            self._update_queue_status()
+            for btn in (self.new_db_btn, self.edit_db_btn, self.sync_btn, self.add_cat_btn):
+                try:
+                    btn.configure(state="disabled")
+                except Exception:
+                    pass
+            self._style_live_button()
+            self._schedule_live_refresh(30000)
+            self._log("Live Mode ON — this desktop is now a client of the shared cloud database; "
+                      "scans and edits go straight to cloud and refresh every 30s. Local databases "
+                      "stay untouched; turn Live Mode off to return to them.")
+            try:
+                self.scan_entry.focus_set()
+            except Exception:
+                pass
+        else:
+            if self._live_pending > 0 or not self._live_q.empty() or self._live_resolving:
+                self._log(f"Live Mode: {self._live_pending} live scan(s) still queued — wait for them to finish before exiting.")
+                return
+            if self._live_refresh_id:
+                try:
+                    self.root.after_cancel(self._live_refresh_id)
+                except Exception:
+                    pass
+                self._live_refresh_id = None
+            old_slug = self._current_slug()
+            self.live_mode = False
+            try:
+                self.db.close()
+            except Exception:
+                pass
+            self.registry = self._local_registry
+            self.category_reg = CategoryRegistry(base_dir=self.registry.base_dir)
+            labels = list(self.registry.list_labels())
+            pick = next((l for l in labels if slugify(l) == old_slug), None) or \
+                ("Default" if "Default" in labels else (labels[0] if labels else "Default"))
+            self.label = pick
+            self.db = self.registry.open(pick)
+            self.db_path = self.db.path
+            self.db_var.set(self.label)
+            self.header_db_var.set(self.label)
+            self._refresh_db_choices()
+            self._refresh_table_category_choices()
+            self._update_window_title()
+            self.refresh_list()
+            self._update_queue_status()
+            for btn in (self.new_db_btn, self.edit_db_btn, self.sync_btn, self.add_cat_btn):
+                try:
+                    btn.configure(state="normal")
+                except Exception:
+                    pass
+            self._style_live_button()
+            self._log("Live Mode OFF — returned to the local SQLite databases "
+                      "(manually sync with Sync Data or merge safely on app exit).")
+            try:
+                self.scan_entry.focus_set()
+            except Exception:
+                pass
+
+    def prepare_close(self) -> None:
+        """Close hooks: default mode merges safely (additive) with cloud on exit."""
+        try:
+            self.db.close()
+        except Exception:
+            pass
+        if self.live_mode:
+            return
+        try:
+            cfg = cloud_sync.load_cloud_config()
+            default_base = (Path(__file__).resolve().parent / "databases").resolve()
+            is_default = Path(self.registry.base_dir).resolve() == default_base
+            if cfg.configured and is_default:
+                def work():
+                    try:
+                        cloud_sync.merge_catalogs(self.registry, cfg)
+                    except Exception:
+                        pass
+                t = threading.Thread(target=work, daemon=True, name="exit-cloud-merge")
+                t.start()
+                t.join(timeout=4.0)
         except Exception:
             pass
 
@@ -2079,7 +2704,7 @@ class ScannerApp:
             return
         old_label = self.label
         self.db.close()
-        self.db = self.registry.open(new_label)
+        self.db = self._open_label_db(new_label)
         self.label = new_label
         self.db_path = self.db.path
         self.db_var.set(self.label)
@@ -2096,6 +2721,9 @@ class ScannerApp:
         self._switch_db(self.db_var.get())
 
     def _add_category_ui(self) -> None:
+        if self.live_mode:
+            self._log("Unavailable in Live Mode — database/category management stays local; exit Live Mode or use the web app.")
+            return
         """Small dialog from the main screen: add a new category preset."""
         dialog = tk.Toplevel(self.root)
         dialog.title("Add category")
@@ -2161,6 +2789,9 @@ class ScannerApp:
             self._on_tree_selection()
 
     def _new_database_ui(self) -> None:
+        if self.live_mode:
+            self._log("Unavailable in Live Mode — database/category management stays local; exit Live Mode or use the web app.")
+            return
         dialog = tk.Toplevel(self.root)
         dialog.title("New database")
         dialog.configure(bg=MAC["card"])
@@ -2213,6 +2844,9 @@ class ScannerApp:
             self._switch_db(result["label"])
 
     def _edit_databases_ui(self) -> None:
+        if self.live_mode:
+            self._log("Unavailable in Live Mode — database/category management stays local; exit Live Mode or use the web app.")
+            return
         """Open the Edit databases popup (reorder / rename / delete)."""
         existing = getattr(self, "_edit_dialog", None)
         if existing is not None:
@@ -2365,6 +2999,9 @@ class ScannerApp:
         if not is_valid_gtin(code):
             self._log(f"{code}: warning — GTIN check digit failed "
                       f"(possible mis-scan); recording anyway")
+        if self.live_mode:
+            self._live_process_scan(code)
+            return
 
         existing = self.db.get(code)
         if self.inventory_audit_mode:
@@ -2416,6 +3053,12 @@ class ScannerApp:
 
     def _update_queue_status(self) -> None:
         """Show the lookup queue state per database in the header."""
+        if self.live_mode:
+            if self._live_pending:
+                self.queue_var.set(f"Live Mode: {self._live_pending} live scan(s) queued — saving to cloud…")
+            else:
+                self.queue_var.set("Live Mode: cloud database · refresh every 30s")
+            return
         entries = []
         current = self._current_slug()
         for db_slug, jobs in list(self._pending_jobs.items()):
@@ -2479,16 +3122,23 @@ class ScannerApp:
         """
         db_slug = job.get("db") or ""
         code = job.get("code") or ""
-        is_current = db_slug == self._current_slug()
+        base_dir = Path(str(job.get("base_dir") or self.registry.base_dir))
+        same_registry = base_dir.resolve() == Path(self.registry.base_dir).resolve()
+        is_current = same_registry and (not self.live_mode) and db_slug == self._current_slug()
         if is_current:
             db = self.db
             label = self.label
             close_after = False
         else:
-            label = self._database_label_for_slug(db_slug)
-            if not label:
-                return None, ""
-            db = self.registry.open(label)
+            label = job.get("label") or display_label(db_slug)
+            reg = self.registry if same_registry else DatabaseRegistry(base_dir=base_dir)
+            if not reg.exists(label):
+                # fall back to any label with matching slug
+                match = next((l for l in reg.list_labels() if slugify(l) == db_slug), None)
+                if not match:
+                    return None, ""
+                label = match
+            db = reg.open(label)
             close_after = True
         try:
             row = db.get(code)
@@ -2576,6 +3226,9 @@ class ScannerApp:
 
     def _queue_refresh(self, code: str) -> None:
         """Queue a re-lookup for an existing row (quantity is not changed)."""
+        if self.live_mode:
+            self._live_relookup(code)
+            return
         db_slug = self._current_slug()
         if code in self._pending_jobs.get(db_slug, {}):
             self._log(f"{code}: lookup already queued or running")
@@ -2700,8 +3353,12 @@ def main() -> None:
 
     def on_close():
         try:
-            app.db.close()
+            app.prepare_close()
         finally:
+            try:
+                app.db.close()
+            except Exception:
+                pass
             root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", on_close)

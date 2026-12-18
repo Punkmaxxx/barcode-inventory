@@ -948,7 +948,10 @@ CREATE TABLE IF NOT EXISTS products (
     quantity_on_hand INTEGER DEFAULT 0,
     last_scanned_at  TEXT DEFAULT '',
     created_at       TEXT DEFAULT '',
-    updated_at       TEXT DEFAULT ''
+    updated_at       TEXT DEFAULT '',
+    rev              INTEGER DEFAULT 0,
+    created_by       TEXT DEFAULT '',
+    updated_by       TEXT DEFAULT ''
 );
 """
 
@@ -1247,6 +1250,17 @@ class InventoryDB:
         self._lock = threading.RLock()
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(path, check_same_thread=False)
+        try:
+            existing_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(products)").fetchall()}
+            for col, ddl in (("rev", "INTEGER DEFAULT 0"),
+                             ("created_by", "TEXT DEFAULT ''"),
+                             ("updated_by", "TEXT DEFAULT ''")):
+                if existing_cols and col not in existing_cols:
+                    self.conn.execute(f"ALTER TABLE products ADD COLUMN {col} {ddl}")
+            if existing_cols:
+                self.conn.commit()
+        except sqlite3.Error:
+            pass
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         with self._lock:
@@ -1383,6 +1397,7 @@ class InventoryDB:
                 "SELECT 1 FROM products WHERE upc = ?", (code,)).fetchone()
             if exists and not overwrite:
                 return "skipped"
+            cols_list = list(ALL_FIELDS) + ["rev", "created_by", "updated_by"]
             vals: list = []
             for field in ALL_FIELDS:
                 v = rec.get(field)
@@ -1405,10 +1420,16 @@ class InventoryDB:
                     vals.append("found" if v == "found" else "not_found")
                 else:
                     vals.append("" if v is None else str(v))
-            cols = ", ".join(ALL_FIELDS)
-            placeholders = ", ".join("?" for _ in ALL_FIELDS)
+            try:
+                vals.append(int(rec.get("rev") or 0))
+            except (TypeError, ValueError):
+                vals.append(0)
+            vals.append("" if rec.get("created_by") is None else str(rec.get("created_by")))
+            vals.append("" if rec.get("updated_by") is None else str(rec.get("updated_by")))
+            cols = ", ".join(cols_list)
+            placeholders = ", ".join("?" for _ in cols_list)
             if overwrite:
-                updates = ", ".join(f"{f} = excluded.{f}" for f in ALL_FIELDS if f != "upc")
+                updates = ", ".join(f"{f} = excluded.{f}" for f in cols_list if f != "upc")
                 sql = (f"INSERT INTO products ({cols}) VALUES ({placeholders}) "
                        f"ON CONFLICT(upc) DO UPDATE SET {updates}")
             else:
@@ -1418,6 +1439,18 @@ class InventoryDB:
         if exists:
             return "updated"
         return "added"
+
+    def replace_products(self, rows: list[dict]) -> int:
+        """Replace all products with imported cloud rows (mirror refresh)."""
+        with self._lock:
+            self.conn.execute("DELETE FROM products")
+            self.conn.execute("DELETE FROM pending_lookups")
+            self.conn.commit()
+        count = 0
+        for rec in rows:
+            if self.import_product(rec, overwrite=True) in ("added", "updated"):
+                count += 1
+        return count
 
     def set_quantity(self, code: str, quantity: int) -> None:
         with self._lock:

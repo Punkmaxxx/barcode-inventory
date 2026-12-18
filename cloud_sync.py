@@ -35,7 +35,15 @@ USER_AGENT = "barcode-inventory-cloud-sync/1.0"
 
 
 class CloudSyncError(RuntimeError):
-    pass
+    def __init__(self, message, status: int = 0, data=None):
+        super().__init__(message)
+        self.status = int(status or 0)
+        self.data = data or {}
+
+
+class CloudConflictError(CloudSyncError):
+    def __init__(self, data: dict):
+        super().__init__(data.get("message") or "Conflict on another device", 409, data)
 
 
 @dataclass
@@ -43,6 +51,7 @@ class CloudConfig:
     url: str = DEFAULT_CLOUD_URL
     token: str = ""
     path: Path | None = None
+    operator: str = ""
 
     @property
     def configured(self) -> bool:
@@ -63,6 +72,7 @@ def load_cloud_config(path=None, env=None) -> CloudConfig:
     cfg_file = config_path(path)
     url = str(env.get("BARCODE_SYNC_URL") or DEFAULT_CLOUD_URL).strip()
     token = str(env.get("BARCODE_SYNC_TOKEN") or "").strip()
+    operator = str(env.get("BARCODE_SYNC_ACTOR") or "").strip()
     token_file = ""
     if cfg_file.is_file():
         try:
@@ -74,6 +84,8 @@ def load_cloud_config(path=None, env=None) -> CloudConfig:
                 url = str(data.get("url")).strip()
             if not token and data.get("token"):
                 token = str(data.get("token")).strip()
+            if not operator and data.get("operator"):
+                operator = str(data.get("operator")).strip()
             if data.get("token_file"):
                 token_file = str(data.get("token_file"))
     if not token and token_file:
@@ -81,15 +93,24 @@ def load_cloud_config(path=None, env=None) -> CloudConfig:
             token = Path(token_file).expanduser().read_text(encoding="utf-8").strip()
         except OSError:
             token = ""
-    return CloudConfig(url=url.rstrip("/"), token=token, path=cfg_file)
+    return CloudConfig(url=url.rstrip("/"), token=token, path=cfg_file,
+                       operator=operator[:40])
 
 
-def save_cloud_config(url: str, token: str, path=None) -> Path:
+def save_cloud_config(url: str, token: str, path=None, operator: str | None = None) -> Path:
     cfg_file = config_path(path)
     cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    if operator is None and cfg_file.is_file():
+        try:
+            old = json.loads(cfg_file.read_text(encoding="utf-8"))
+            operator = str(old.get("operator") or "") if isinstance(old, dict) else ""
+        except (OSError, ValueError):
+            operator = ""
+    data_out = {"url": url.strip().rstrip("/"), "token": token.strip()}
+    if operator:
+        data_out["operator"] = str(operator).strip()[:40]
     tmp = cfg_file.with_name(cfg_file.name + ".tmp")
-    tmp.write_text(json.dumps({"url": url.strip().rstrip("/"), "token": token.strip()},
-                              indent=2) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(data_out, indent=2) + "\n", encoding="utf-8")
     try:
         os.chmod(tmp, 0o600)
     except OSError:
@@ -114,6 +135,7 @@ def _request_json(cfg: CloudConfig, path: str, method: str = "GET",
             "Content-Type": "application/json",
             "Authorization": "Bearer " + cfg.token,
             "User-Agent": USER_AGENT,
+            **({"X-Actor": cfg.operator} if getattr(cfg, "operator", "") else {}),
         })
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -127,8 +149,11 @@ def _request_json(cfg: CloudConfig, path: str, method: str = "GET",
             detail = parsed.get("message") or parsed.get("error") or ""
         except Exception:
             pass
-        raise CloudSyncError(f"Cloud request failed (HTTP {exc.code})"
-                             + (f": {detail}" if detail else "")) from None
+        err = CloudSyncError(f"Cloud request failed (HTTP {exc.code})"
+                             + (f": {detail}" if detail else ""), exc.code, parsed if 'parsed' in locals() else None)
+        if exc.code == 409 and isinstance(err.data, dict) and err.data.get("error") == "conflict":
+            raise CloudConflictError(err.data) from None
+        raise err from None
     except urllib.error.URLError as exc:
         reason = getattr(exc, "reason", exc)
         raise CloudSyncError(f"Cloud connection failed: {reason}") from None
@@ -392,3 +417,56 @@ def summarize_result(mode: str, result: dict) -> str:
                 f"{result.get('local_dbs_removed', 0)} local extra DB(s) removed. "
                 f"Backup: databases/backups/{backup_name}.")
     return "Sync complete."
+
+
+# ---------------------------------------------------------------------------
+# Live Mode helpers (desktop acts as a cloud client)
+# ---------------------------------------------------------------------------
+
+def live_request(cfg: CloudConfig, method: str, path: str, payload=None,
+                 timeout: int = 30) -> dict:
+    return _request_json(cfg, path, method, payload, timeout=timeout)
+
+
+def live_refresh_mirror(registry: DatabaseRegistry, cfg: CloudConfig,
+                        export_data: dict | None = None) -> dict:
+    """Refresh the live-mirror local SQLite files from the cloud export."""
+    export = export_data if export_data is not None else export_cloud_inventory(cfg)
+    databases = [d for d in (export.get("databases") or []) if d.get("slug")]
+    products = [p for p in (export.get("products") or [])
+                if p.get("db_slug") and p.get("upc")]
+    by_db: dict[str, list[dict]] = {}
+    for p in products:
+        by_db.setdefault(str(p["db_slug"]), []).append(p)
+    registry.base_dir.mkdir(parents=True, exist_ok=True)
+    active_slugs = {str(d["slug"]) for d in databases}
+    changed = 0
+    for d in databases:
+        slug = str(d["slug"])
+        path = registry.base_dir / f"{slug}.db"
+        db = InventoryDB(str(path))
+        try:
+            changed += db.replace_products(by_db.get(slug, []))
+        finally:
+            db.close()
+    # remove mirror DBs no longer in cloud
+    for f in list(registry.base_dir.glob("*.db")):
+        if f.stem not in active_slugs:
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    Path(str(f) + suffix).unlink()
+                except FileNotFoundError:
+                    pass
+    # mirror categories
+    cat_names = sorted(
+        {str(n).strip() for n in (export.get("categories") or []) if str(n).strip()}
+        | {str(n).strip() for n in DEFAULT_CATEGORIES}, key=str.lower)
+    cat_reg = CategoryRegistry(base_dir=registry.base_dir)
+    cat_reg.path.write_text(json.dumps(cat_names, indent=1, ensure_ascii=False),
+                            encoding="utf-8")
+    labels = [str(d.get("label") or display_label(str(d["slug"])))
+              for d in databases]
+    if labels:
+        registry.set_order(labels)
+    return {"databases": len(databases), "products": len(products),
+            "changed": changed}

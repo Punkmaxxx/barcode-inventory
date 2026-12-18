@@ -21,7 +21,7 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
-- `python3 -m unittest test_inventory`: **79/79 tests pass**.
+- `python3 -m unittest test_inventory`: **80/80 tests pass**.
 - **Sync Data + toolbar layout + multi-user hardening** (2026-12-17) —
   desktop toolbar now keeps database selector / `+ New database` /
   `Edit databases…` / **Sync Data** on the top row; `Audit catalog` and
@@ -50,7 +50,38 @@
   Production `SYNC_TOKEN` rotated and saved only in local
   `barcode-inventory/cloud-sync.json`; **never print/commit it**. Verified
   local API/race tests, desktop Xvfb `SYNC_DATA_GUI_OK`, live production
-  additive push + fresh-device pull (temp DBs cleaned), 79/79 unit tests.
+  additive push + fresh-device pull (temp DBs cleaned), 80/80 unit tests.
+- **Live Mode + desktop conflicts + exit sync** (2026-12-17) — toolbar
+  `Live Mode` toggle (`self.live_btn`, green `Live Mode: ON`, title suffix
+  `LIVE MODE`). OFF = local SQLite untouched; on app close (`prepare_close`
+  from `main.on_close`) default registry (`<script>/databases`) runs a
+  best-effort additive `cloud_sync.merge_catalogs` with a 4s thread join so
+  local additions/cloud additions meet safely at exit. ON = build/refresh
+  disposable `databases/live-mirror/` via `cloud_sync.live_refresh_mirror`,
+  swap `self.registry` to the mirror, open `LiveInventoryDB` (subclass of
+  InventoryDB whose `update_fields`/`set_quantity`/`delete` call
+  `_live_update_fields`/`_live_set_quantity`/`_live_delete_product`), disable
+  new/edit DB, Add category and Sync Data buttons. Live scans enqueue on
+  `_live_q` and a daemon worker calls cloud `/api/inventory/scan` with
+  `base_rev` (existing mirror rev or 0), retry-on-network; results handled in
+  `_poll_live_results`; `LiveConflictDialog` modal offers Keep existing data
+  (default) vs Force this add/edit (retry `force:true` at latest rev) with
+  alert text for edits/adds elsewhere. 30s background refresh
+  (`_schedule_live_refresh`/`_start_live_refresh`, skipped while a modal/grab
+  is open) updates mirror and UI; lookup-queued scans refresh in 3.5s.
+  `InventoryDB` products schema now also has `rev`, `created_by`,
+  `updated_by` (auto-ALTER for existing local DBs), `import_product` imports
+  them, and `replace_products(rows)` refreshes a mirror DB. Pending local
+  lookup jobs carry `base_dir`/`label` so they finish against their original
+  local registry even after entering Live Mode. `cloud_sync.CloudConfig`
+  supports `operator` (`cloud-sync.json` `"operator"` or `BARCODE_SYNC_ACTOR`,
+  sent as `X-Actor`) and `_request_json` raises `CloudConflictError` on 409.
+  Live scratch Xvfb test `LIVE_MODE_DESKTOP_OK` covered enabling, mirror
+  switch, live scan/attribution, scan Keep/Force conflicts, edit Keep/Force,
+  absolute set_quantity, remote refresh, live delete, clean disable back to
+  local untouched DB. Unit tests 80/80 (added mirror replace/rev attribution
+  test). Production `cloud-sync.json` has `operator: Main Desktop`; never
+  print/commit the file.
 - **Category inference on import** (2026-12-15) — `infer_category(raw_category,
   title, brand, description)` in inventory_db.py: exact preset match on the
   raw provider category (incl. per ">" segment) → rulebook scored across

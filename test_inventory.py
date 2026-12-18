@@ -1043,6 +1043,36 @@ class TestCloudImportAndConfig(unittest.TestCase):
             import shutil
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_replace_products_keeps_rev_and_attribution(self):
+        td = tempfile.mkdtemp()
+        try:
+            db = InventoryDB(str(Path(td) / "mirror.db"))
+            row = {"upc": "121212121212", "title": "Mirror One", "quantity_on_hand": 3,
+                   "lookup_status": "found", "rev": 7, "created_by": "Zack",
+                   "updated_by": "Boone"}
+            self.assertEqual(db.import_product(row, overwrite=True), "added")
+            got = db.get("121212121212")
+            self.assertEqual(got["rev"], 7)
+            self.assertEqual(got["created_by"], "Zack")
+            self.assertEqual(got["updated_by"], "Boone")
+            db.queue_lookup("121212121212")
+            n = db.replace_products([
+                {"upc": "343434343434", "title": "Mirror Two", "quantity_on_hand": 9,
+                 "lookup_status": "found", "rev": 11, "created_by": "Ira",
+                 "updated_by": "Ira"},
+            ])
+            self.assertEqual(n, 1)
+            self.assertIsNone(db.get("121212121212"))
+            self.assertEqual(db.pending_lookups(), [])
+            got2 = db.get("343434343434")
+            self.assertEqual(got2["rev"], 11)
+            self.assertEqual(got2["quantity_on_hand"], 9)
+            self.assertEqual(got2["created_by"], "Ira")
+            db.close()
+        finally:
+            import shutil
+            shutil.rmtree(td, ignore_errors=True)
+
     def test_fresh_base_dir_created_for_cloud_import(self):
         td = tempfile.mkdtemp()
         try:

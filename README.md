@@ -50,6 +50,15 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
   backup) and refresh from the cloud copy. Additive sync never overwrites
   existing rows/quantities, so multiple employees can use the system at once.
   Audit buttons now live on their own row below the database selector.
+- **Live Mode (toolbar toggle)** — default OFF keeps the local SQLite database
+  as the working copy (manual Sync Data, plus a safe additive cloud merge on
+  app exit when cloud sync is configured). Turning Live Mode ON switches this
+  desktop into a cloud-database client like the web app: cloud data mirrors
+  into `databases/live-mirror/`, scans and edits go straight to the shared
+  cloud D1 database, a background refresh runs every 30 seconds, and
+  optimistic conflict alerts appear when an item was edited/added on another
+  device (Keep existing data vs Force this add/edit). Turning Live Mode OFF
+  returns to the untouched local databases.
 - **Resilient lookups** — unknown/new UPCs are written into the database
   immediately as `lookup_status = not_found` with their quantity, then
   enriched when the online lookup finishes; nothing can be lost while
@@ -356,6 +365,40 @@ cloud catalog served by `https://spoiled-rotten.date`:
   `cloud_sync` tests use temporary registries, and the Sync Data dialog runs
   network I/O on a worker thread with a queue polled by Tk's `after`.
 
+## Live Mode (desktop as a cloud client)
+
+Default mode is local-first: the SQLite files under `databases/` are saved on
+every scan/edit, cloud uploads are manual via **Sync Data**, and closing the
+program performs a best-effort additive cloud merge when `cloud-sync.json` is
+configured (so unsynced additions/new cloud items meet at exit; cloud rows are
+never overwritten).
+
+Press **Live Mode** on the top toolbar to switch into cloud-client mode:
+
+- The desktop builds a disposable mirror under `databases/live-mirror/` from
+  `GET /api/sync/inventory/export`; the original local databases are not
+  touched.
+- Scans call `POST /api/inventory/scan` through a background FIFO worker (UI
+  scanner input stays responsive); product edits, inline categories, quantity
+  amendments, Delete and Audit inventory stock saves call the cloud API with
+  optimistic `base_rev` checks.
+- A worker refreshes the mirror from the cloud every **30 seconds** (and after
+  queued lookups) unless a dialog is open; other devices' additions and edits
+  appear automatically.
+- **Conflict alerts:** if the server returns HTTP 409 (`conflict`), a modal
+  alert says the item is being edited/added elsewhere and shows the other
+  device's values. Choose **Keep existing data** (default; adopts the server
+  row and drops the local change) or **Force this add/edit** (retries with
+  `force:true` + the latest revision). Same behavior covers simultaneous
+  scanner additions of the same new UPC.
+- Attribution: cloud requests carry `X-Actor` from `"operator"` in
+  `cloud-sync.json` (env `BARCODE_SYNC_ACTOR`; defaults to `desktop-sync`);
+  set e.g. `"operator": "Main Desktop"` per machine. The machine uses the
+  admin `SYNC_TOKEN`; per-employee accounts/roles apply to the web tools.
+- Database/category management and manual Sync Data are disabled while Live
+  Mode is on; exit Live Mode to return to local SQLite. The button turns green
+  (`Live Mode: ON`) and the window title appends `LIVE MODE`.
+
 ## Database schema (`products` table, SQLite)
 
 `upc` (PK) · `title` · `brand` · `manufacturer` · `description` ·
@@ -383,7 +426,7 @@ after switching databases or restarting the app.
 ## Tests
 
 ```bash
-python3 -m unittest test_inventory -v   # 79 offline tests (also runs under pytest if installed)
+python3 -m unittest test_inventory -v   # 80 offline tests (also runs under pytest if installed)
 ```
 
 ## Troubleshooting
