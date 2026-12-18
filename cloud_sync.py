@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import socket
 import sqlite3
 import time
 import urllib.error
@@ -54,10 +56,17 @@ class CloudConfig:
     token: str = ""
     path: Path | None = None
     operator: str = ""
+    device: str = ""
 
     @property
     def configured(self) -> bool:
         return bool(self.url.strip() and self.token.strip())
+
+
+def _clean_device(raw) -> str:
+    """Sanitize the X-Device label accepted by the Worker (48 chars max)."""
+    text = str(raw or "").strip()[:48]
+    return text if re.fullmatch(r"[A-Za-z0-9 _.()\-/]{1,48}", text) else ""
 
 
 def config_path(path=None) -> Path:
@@ -75,6 +84,7 @@ def load_cloud_config(path=None, env=None) -> CloudConfig:
     url = str(env.get("BARCODE_SYNC_URL") or DEFAULT_CLOUD_URL).strip()
     token = str(env.get("BARCODE_SYNC_TOKEN") or "").strip()
     operator = str(env.get("BARCODE_SYNC_ACTOR") or "").strip()
+    device = str(env.get("BARCODE_SYNC_DEVICE") or "").strip()
     token_file = ""
     if cfg_file.is_file():
         try:
@@ -88,6 +98,8 @@ def load_cloud_config(path=None, env=None) -> CloudConfig:
                 token = str(data.get("token")).strip()
             if not operator and data.get("operator"):
                 operator = str(data.get("operator")).strip()
+            if not device and data.get("device"):
+                device = str(data.get("device")).strip()
             if data.get("token_file"):
                 token_file = str(data.get("token_file"))
     if not token and token_file:
@@ -95,22 +107,35 @@ def load_cloud_config(path=None, env=None) -> CloudConfig:
             token = Path(token_file).expanduser().read_text(encoding="utf-8").strip()
         except OSError:
             token = ""
+    if not device:
+        try:
+            device = socket.gethostname()
+        except OSError:
+            device = ""
     return CloudConfig(url=url.rstrip("/"), token=token, path=cfg_file,
-                       operator=operator[:40])
+                       operator=operator[:40], device=_clean_device(device))
 
 
-def save_cloud_config(url: str, token: str, path=None, operator: str | None = None) -> Path:
+def save_cloud_config(url: str, token: str, path=None, operator: str | None = None,
+                      device: str | None = None) -> Path:
     cfg_file = config_path(path)
     cfg_file.parent.mkdir(parents=True, exist_ok=True)
-    if operator is None and cfg_file.is_file():
+    old = {}
+    if (operator is None or device is None) and cfg_file.is_file():
         try:
-            old = json.loads(cfg_file.read_text(encoding="utf-8"))
-            operator = str(old.get("operator") or "") if isinstance(old, dict) else ""
+            loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+            old = loaded if isinstance(loaded, dict) else {}
         except (OSError, ValueError):
-            operator = ""
+            old = {}
+    if operator is None:
+        operator = str(old.get("operator") or "")
+    if device is None:
+        device = str(old.get("device") or "")
     data_out = {"url": url.strip().rstrip("/"), "token": token.strip()}
     if operator:
         data_out["operator"] = str(operator).strip()[:40]
+    if device:
+        data_out["device"] = _clean_device(device)
     tmp = cfg_file.with_name(cfg_file.name + ".tmp")
     tmp.write_text(json.dumps(data_out, indent=2) + "\n", encoding="utf-8")
     try:
@@ -138,6 +163,7 @@ def _request_json(cfg: CloudConfig, path: str, method: str = "GET",
             "Authorization": "Bearer " + cfg.token,
             "User-Agent": USER_AGENT,
             **({"X-Actor": cfg.operator} if getattr(cfg, "operator", "") else {}),
+            **({"X-Device": cfg.device} if getattr(cfg, "device", "") else {}),
         })
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:

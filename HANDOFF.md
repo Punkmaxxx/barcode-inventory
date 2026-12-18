@@ -21,7 +21,7 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
-- `python3 -m unittest test_inventory`: **90/90 tests pass**.
+- `python3 -m unittest test_inventory`: **101/101 tests pass**.
 - **Sync Data + toolbar layout + multi-user hardening** (2026-12-17) —
   desktop toolbar now keeps database selector / `+ New database` /
   `Edit databases…` / **Sync Data** on the top row; `Audit catalog` and
@@ -62,20 +62,30 @@
   InventoryDB whose `update_fields`/`set_quantity`/`delete` call
   `_live_update_fields`/`_live_set_quantity`/`_live_delete_product`), disable
   new/edit DB, Add category and Sync Data buttons. Live scans enqueue on
-  `_live_q` and a daemon worker calls cloud `/api/inventory/scan` with
-  `base_rev` (existing mirror rev or 0), retry-on-network; results handled in
-  `_poll_live_results`; `LiveConflictDialog` modal offers Keep existing data
-  (default) vs Force this add/edit (retry `force:true` at latest rev) with
-  alert text for edits/adds elsewhere. 30s background refresh
+  `_live_q` and a daemon worker calls cloud `/api/inventory/scan`; known
+  products increment atomically **without** `base_rev` (edits to unrelated
+  fields elsewhere no longer block a scan), while brand-new UPCs still send
+  `base_rev:0` so a concurrent first-add prompts; retry-on-network; results
+  handled in `_poll_results`/`_poll_live_results`. `LiveConflictDialog` modal
+  offers Keep existing data (default) vs Force this add/edit (retry
+  `force:true` at latest rev) with alert text for edits/adds elsewhere; it
+  now lists each conflicting field (yours/theirs/editor/time). Product edits
+  send only changed fields plus `base_fields` baselines (per-field conflict
+  detection), so edits to different fields merge; Keep keeps the other
+  device's conflicting field(s) and still saves your non-conflicting fields,
+  Force overwrites with your change. 30s background refresh
   (`_schedule_live_refresh`/`_start_live_refresh`, skipped while a modal/grab
   is open) updates mirror and UI; lookup-queued scans refresh in 3.5s.
   `InventoryDB` products schema now also has `rev`, `created_by`,
   `updated_by` (auto-ALTER for existing local DBs), `import_product` imports
-  them, and `replace_products(rows)` refreshes a mirror DB. Pending local
+  them,  and `replace_products(rows)` refreshes a mirror DB. Pending local
   lookup jobs carry `base_dir`/`label` so they finish against their original
   local registry even after entering Live Mode. `cloud_sync.CloudConfig`
-  supports `operator` (`cloud-sync.json` `"operator"` or `BARCODE_SYNC_ACTOR`,
-  sent as `X-Actor`) and `_request_json` raises `CloudConflictError` on 409.
+  supports employee/operator label `operator` (`cloud-sync.json` `"operator"`
+  or `BARCODE_SYNC_ACTOR`, sent as `X-Actor`) and machine label `device`
+  (`"device"` or `BARCODE_SYNC_DEVICE`, defaults to hostname, sent as
+  `X-Device`) and `_request_json` raises `CloudConflictError` on 409. The
+  Worker records both in `activity_log` (`actor`/`device`).
   Live scratch Xvfb test `LIVE_MODE_DESKTOP_OK` covered enabling, mirror
   switch, live scan/attribution, scan Keep/Force conflicts, edit Keep/Force,
   absolute set_quantity, remote refresh, live delete, clean disable back to
@@ -132,6 +142,35 @@
   loopback fake Worker verified pull into table, scan/edit/push outbox,
   lookup queueing, operator header and status badge (`CLOUD_AGENT_GUI_OK`).
   No Worker/D1 changes or deploy were needed (existing endpoints only).
+- **Per-field conflicts + device labels + mocked-HTTP lookup tests**
+  (2026-12-18) — `DetailPopover` now sends only changed fields plus
+  `base_fields` (original values) and an optional `base_fields` kwarg to
+  `on_save` (callbacks without it keep the old 2-arg contract). Sync
+  backends record `base_fields` in queued PATCH ops. Worker API (spoilage
+  repo, migration 0005 deployed) checks conflicts per supplied field against
+  the client baseline: edits to different fields merge cleanly (response
+  `notices` lists fields changed elsewhere since `base_rev`), same-field
+  edits return 409 `conflicts:[{field,label,base_value,current_value,
+  updated_by,updated_at}]` and per-field metadata `field_updates`. Keep
+  existing keeps cloud values for conflicting fields and saves the other
+  changed fields; Force overwrites. Desktop background outbox resolves
+  conflicts by default: keeps cloud values for conflicting fields, adopts
+  them locally, replays only safe fields (new op without baselines), logs
+  Activity warning. Live Mode does the same interactively with per-field
+  dialog lines. Scans of known products omit `base_rev` (atomic increment);
+  new UPCs keep the `base_rev:0` creation race. Activity requests carry
+  `X-Actor` (operator) + `X-Device` (device label; default hostname).
+  Tests: `test_inventory` **101/101** — new `TestLookupHttpMocked` (mocked
+  `urlopen` covers OFF/UPCitemdb/OpenGtinDB/OpenLibrary mapping, brand/
+  measures/category normalization, first-hit order, 404 fallthrough,
+  two-error stop, error-then-success, ISBN gate), `TestCloudDeviceConfig`
+  (operator/device config + X-Device header), and background per-field
+  conflict tests in `TestCloudAgent` (FakeCloud now implements `base_fields`
+  conflicts). JS tests for `web/src` lookup/fields/outbox live in the
+  spoilage-tracker repo (`npm test`, 22 tests); they surfaced and fixed JS↔
+  Python drift: `gtin14("")`/last-14-digits, English-measure canonicalization
+  + mg conversion, OFF `manufacturer`/`image_front_url`. Production Worker
+  `1de27f80-f80f-4aec-b0e8-bd50d4271b31` + D1 migration 0005 applied.
 - **Category inference on import** (2026-12-15) — `infer_category(raw_category,
   title, brand, description)` in inventory_db.py: exact preset match on the
   raw provider category (incl. per ">" segment) → rulebook scored across
@@ -535,17 +574,20 @@ python3 -m unittest test_inventory -v                # tests
    into `CloudAgent`; the committed tests use an in-memory `FakeCloud` with
    no sockets. `cloud-sync.json` holds the production token — never print or
    commit it; `cloud-sync-state.json`/`cloud-outbox.json` live under the
-   git-ignored `databases/` dir. A 401 means check the token in Sync Data
+   git-ignored `databases/` dir. `cloud-sync.json` may also carry `"operator"`
+   (employee/operator label, sent as `X-Actor`) and `"device"` (machine label,
+   sent as `X-Device`; env `BARCODE_SYNC_DEVICE`; defaults to hostname) for
+   the activity log. A 401 means check the token in Sync Data
    (ops stay queued); a 404 scan warning means the cloud database was
    deleted/missing — do not auto-revive deleted cloud databases.
 
 ## Next steps / ideas
 
-- Multi-user follow-ups: per-field conflict/version notices for simultaneous
-  same-field edits (desktop background outbox is intentionally
-  last-write-wins/idempotent and cloud scan upserts are atomic, so no count
-  is lost; Live Mode keeps the base_rev Keep/Force prompt), employee/device
-  labels in the activity log beyond the desktop `X-Actor` operator label.
+- Multi-user follow-ups: done 2026-12-18 (per-field conflict/version notices,
+  base_fields baselines, conflict Keep/Force defaults for web/Live/background
+  outbox, employee `X-Actor` + device `X-Device` labels in `activity_log`).
+  Later candidates: per-field recent-editor UI hints, structured per-device
+  changelog, optional phone camera fallback, PWA manifest/icons.
 - Background adapter notes: auto-pull refreshes cloud-tracked rows only;
   divergent local-owned rows (`rev` == 0) are preserved (Sync Data wipe or
   manual edit can reconcile); database management (rename/copy/clear/delete)
@@ -556,10 +598,10 @@ python3 -m unittest test_inventory -v                # tests
   - sync or import/export with the Android scanner,
   - price history or reorder thresholds,
   - better nutrition display.
-- Add tests for `lookup_chain` merging with mocked HTTP responses (the
-  current tests are fully offline and cover DB/validation/cloud-adapter with
-  an in-memory fake).
-- Consider a small `requirements-dev.txt` (pytest) if the owner wants it.
+- Lookup HTTP mapping is now covered by mocked-HTTP tests
+  (`TestLookupHttpMocked`); JS parity is covered by `web/tests` in the
+  spoilage-tracker repo (`cd web && npm test`). Keep both suites green when
+  changing providers or rules.
 
 ## Environment notes
 

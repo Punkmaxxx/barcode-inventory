@@ -1503,8 +1503,12 @@ class InventoryDB:
             self.conn.commit()
             return max(0, cur.rowcount)
 
-    def update_fields(self, code: str, fields: dict) -> dict | None:
+    def update_fields(self, code: str, fields: dict,
+                      base_fields: dict | None = None) -> dict | None:
         """Update manually edited fields for one product row.
+
+        ``base_fields`` is optional client-side concurrency metadata used by
+        cloud-aware subclasses; the plain SQLite database ignores it.
 
         Unlike record_scan(), an explicit empty text value clears the field
         (the user meant it). Price fields accept None/blank for 'unset';

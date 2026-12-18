@@ -1,6 +1,7 @@
 """Offline unit tests: python3 -m unittest test_inventory -v
 (or plain: python3 test_inventory.py)"""
 
+import io
 import json
 import os
 import re
@@ -10,9 +11,11 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -541,6 +544,271 @@ class TestLookupChain(unittest.TestCase):
         self.assertIsNone(inventory_db.parse_opengtindb("\nerror=0\n---\n"))
 
 
+class _FakeResponse:
+    def __init__(self, body: str):
+        self._body = body.encode("utf-8")
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _FakeUrlOpen:
+    """Mock urllib.request.urlopen backed by a URL -> (status, body) handler."""
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.urls: list[str] = []
+
+    def __call__(self, req, timeout=None):
+        url = getattr(req, "full_url", None) or str(req)
+        self.urls.append(url)
+        result = self.handler(url)
+        status, body = result if isinstance(result, tuple) else (200, result)
+        if status == "network":
+            raise urllib.error.URLError("connection refused")
+        if status == 404:
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))
+        if status >= 500:
+            raise urllib.error.HTTPError(url, status, "Server Error", {}, io.BytesIO(b""))
+        text = body if isinstance(body, str) else json.dumps(body)
+        return _FakeResponse(text)
+
+
+class TestLookupHttpMocked(unittest.TestCase):
+    """Provider mapping + merging through lookup_chain with mocked HTTP."""
+
+    def _run(self, handler, code="036000291452", attempts=1):
+        opener = _FakeUrlOpen(handler)
+        with mock.patch("urllib.request.urlopen", opener):
+            for _ in range(attempts - 1):
+                inventory_db.lookup_chain(code)
+            return inventory_db.lookup_chain(code), opener
+
+    def test_off_json_mapping_merges_and_normalizes(self):
+        payload = {
+            "status": 1,
+            "product": {
+                "product_name": "Potato Chips Sea Salt",
+                "product_name_en": "Potato Chips Sea Salt",
+                "brands": "KETTLE BRAND,Other Co",
+                "manufacturing_places": "USA",
+                "generic_name": "Crispy chips",
+                "categories": "Snacks > Chips",
+                "quantity": "368 g",
+                "serving_size": "28 g",
+                "serving_quantity": 28,
+                "image_front_url": "https://img.example/front.jpg",
+                "allergens": "milk",
+                "ingredients_text": "Potatoes, oil",
+                "nutriments": {"energy_100g": 500},
+            },
+        }
+
+        def handler(url):
+            if "world.openfoodfacts.org" in url:
+                return 200, payload
+            raise AssertionError(f"unexpected provider request: {url}")
+
+        (info, hits, had_error), opener = self._run(handler)
+        self.assertEqual(hits, ["openfoodfacts"])
+        self.assertFalse(had_error)
+        self.assertEqual(len(opener.urls), 1)
+        self.assertIn("world.openfoodfacts.org/api/v2/product/036000291452.json",
+                      opener.urls[0])
+        self.assertEqual(info["lookup_status"], "found")
+        self.assertEqual(info["title"], "Potato Chips Sea Salt")
+        self.assertEqual(info["brand"], "Kettle Brand")
+        self.assertEqual(info["manufacturer"], "USA")
+        self.assertEqual(info["description"], "Crispy chips")
+        self.assertEqual(info["size"], "13 oz")
+        self.assertEqual(info["serving_size"], "1 oz")
+        self.assertEqual(info["category"], "Chips & Crisps")
+        self.assertEqual(info["image_url"], "https://img.example/front.jpg")
+        self.assertEqual(info["allergens"], "milk")
+        self.assertEqual(info["ingredients"], "Potatoes, oil")
+        self.assertEqual(json.loads(info["nutriments"]), {"energy_100g": 500})
+
+    def test_first_hit_beauty_facts_skips_later_providers(self):
+        def handler(url):
+            if "world.openfoodfacts.org" in url:
+                return 200, {"status": 0}
+            if "world.openbeautyfacts.org" in url:
+                return 200, {
+                    "status": 1,
+                    "product": {
+                        "product_name": "Vanishing Cream",
+                        "brands": "nivea,Beiersdorf",
+                        "categories": "Skin Care",
+                        "quantity": "200 ml",
+                    },
+                }
+            raise AssertionError(f"unexpected provider request: {url}")
+
+        (info, hits, had_error), opener = self._run(handler)
+        self.assertEqual(hits, ["openbeautyfacts"])
+        self.assertFalse(had_error)
+        self.assertEqual(info["title"], "Vanishing Cream")
+        self.assertEqual(info["brand"], "Nivea")
+        self.assertEqual(info["size"], "6.8 fl oz")
+        # 404/not-found responses do not set had_error and stop after a hit.
+        self.assertEqual(len(opener.urls), 2)
+        self.assertIn("world.openbeautyfacts.org", opener.urls[1])
+        self.assertFalse(any("openpetfoodfacts" in u for u in opener.urls))
+
+    def test_404s_fall_through_to_upcitemdb_mapping(self):
+        def handler(url):
+            if "/api/v2/product/" in url:
+                return 404, ""
+            if "api.upcitemdb.com" in url:
+                return 200, {
+                    "items": [{
+                        "title": "Cola 12 fl oz",
+                        "brand": "coca-cola",
+                        "manufacturer": "Coca-Cola Company",
+                        "description": "Classic cola",
+                        "category": "Beverages",
+                        "size": "12 fl oz",
+                        "model": "MK-01",
+                        "color": "Red",
+                        "images": ["https://img.example/cola.jpg"],
+                        "offers": [
+                            {"price": 1.99, "currency": "USD"},
+                            {"price": 2.49, "currency": "USD"},
+                        ],
+                    }],
+                }
+            raise AssertionError(f"unexpected provider request: {url}")
+
+        (info, hits, had_error), opener = self._run(handler)
+        self.assertEqual(hits, ["upcitemdb"])
+        self.assertFalse(had_error)
+        self.assertEqual(len(opener.urls), 5)
+        self.assertEqual(info["title"], "Cola 12 fl oz")
+        self.assertEqual(info["brand"], "Coca-Cola")
+        self.assertEqual(info["manufacturer"], "Coca-Cola Company")
+        self.assertEqual(info["size"], "12 fl oz")
+        self.assertEqual(info["category"], "Beverages")
+        self.assertEqual(info["lowest_price"], 1.99)
+        self.assertEqual(info["highest_price"], 2.49)
+        self.assertEqual(info["currency"], "USD")
+        self.assertEqual(info["image_url"], "https://img.example/cola.jpg")
+
+    def test_opengtindb_text_mapping(self):
+        body = "\n".join([
+            "---", "error=0", "detailname=Test Cola", "vendor=ACME CORP",
+            "maincat=Getränke", "subcat=Cola", "descr=Sparkling", "---", "",
+        ])
+
+        def handler(url):
+            if "/api/v2/product/" in url:
+                return 404, ""
+            if "api.upcitemdb.com" in url:
+                return 200, {"items": []}
+            if "opengtindb.org" in url:
+                return 200, body
+            raise AssertionError(f"unexpected provider request: {url}")
+
+        (info, hits, had_error), opener = self._run(handler)
+        self.assertEqual(hits, ["opengtindb"])
+        self.assertFalse(had_error)
+        self.assertEqual(len(opener.urls), 6)
+        self.assertEqual(info["title"], "Test Cola")
+        self.assertEqual(info["brand"], "Acme Corp")
+        self.assertEqual(info["description"], "Sparkling")
+        self.assertEqual(info["category"], "Beverages")
+
+    def test_opengtindb_demo_rate_limit_is_not_found(self):
+        def handler(url):
+            if "/api/v2/product/" in url:
+                return 404, ""
+            if "api.upcitemdb.com" in url:
+                return 200, {"items": []}
+            if "opengtindb.org" in url:
+                return 200, "error=5\n---\n"
+            raise AssertionError(f"unexpected provider request: {url}")
+
+        (info, hits, had_error), opener = self._run(handler, code="012345678905")
+        self.assertEqual(info, {"lookup_status": "not_found"})
+        self.assertEqual(hits, [])
+        self.assertFalse(had_error)
+        self.assertFalse(any("openlibrary.org" in u for u in opener.urls))
+
+    def test_openlibrary_isbn_mapping_and_gate(self):
+        def handler(url):
+            if "/api/v2/product/" in url:
+                return 404, ""
+            if "api.upcitemdb.com" in url:
+                return 200, {"items": []}
+            if "opengtindb.org" in url:
+                return 200, "error=5\n"
+            if "openlibrary.org" in url:
+                return 200, {
+                    "title": "The Pragmatic Programmer",
+                    "publishers": ["Addison-Wesley Professional"],
+                    "covers": [12345],
+                    "number_of_pages": 352,
+                }
+            raise AssertionError(f"unexpected provider request: {url}")
+
+        (info, hits, had_error), opener = self._run(handler, code="9780132350884")
+        self.assertEqual(hits, ["openlibrary"])
+        self.assertFalse(had_error)
+        self.assertEqual(info["title"], "The Pragmatic Programmer")
+        self.assertEqual(info["brand"], "Addison-Wesley Professional")
+        self.assertEqual(info["size"], "352 pages")
+        self.assertEqual(info["category"], "")
+        self.assertEqual(info["image_url"],
+                         "https://covers.openlibrary.org/b/id/12345-L.jpg")
+        self.assertIn("openlibrary.org/isbn/9780132350884.json", opener.urls[-1])
+
+        # Non-ISBN barcodes never hit Open Library.
+        (info2, hits2, had_error2), opener2 = self._run(
+            handler, code="012345678905")
+        self.assertEqual(info2, {"lookup_status": "not_found"})
+        self.assertEqual(hits2, [])
+        self.assertFalse(had_error2)
+        self.assertFalse(any("openlibrary.org" in u for u in opener2.urls))
+
+    def test_two_consecutive_provider_errors_stop_the_chain(self):
+        def handler(url):
+            return "network", ""
+
+        (info, hits, had_error), opener = self._run(handler)
+        self.assertEqual(info, {"lookup_status": "not_found"})
+        self.assertEqual(hits, [])
+        self.assertTrue(had_error)
+        self.assertEqual(len(opener.urls), 2)
+        self.assertIn("world.openfoodfacts.org", opener.urls[0])
+        self.assertIn("world.openbeautyfacts.org", opener.urls[1])
+
+    def test_error_then_success_reports_had_error(self):
+        def handler(url):
+            if "world.openfoodfacts.org" in url:
+                return "network", ""
+            if "world.openbeautyfacts.org" in url:
+                return 200, {
+                    "status": 1,
+                    "product": {
+                        "product_name": "Hand Soap",
+                        "brands": "soft soap",
+                        "quantity": "12 fl oz",
+                    },
+                }
+            raise AssertionError(f"unexpected provider request: {url}")
+
+        (info, hits, had_error), opener = self._run(handler)
+        self.assertEqual(hits, ["openbeautyfacts"])
+        self.assertTrue(had_error)
+        self.assertEqual(info["title"], "Hand Soap")
+        self.assertEqual(len(opener.urls), 2)
+
+
 class TestTableSorting(unittest.TestCase):
     ROWS = [
         {"upc": "012000161155", "title": "water", "brand": "Acme",
@@ -1008,6 +1276,48 @@ class TestPendingLookupQueue(DbTestCase):
         self.assertEqual(self.db.pending_lookups(), [])
 
 
+class TestCloudDeviceConfig(unittest.TestCase):
+    """Device label config + X-Device header for the Worker activity log."""
+
+    def test_device_config_roundtrip_env_and_header(self):
+        td = tempfile.mkdtemp()
+        try:
+            path = Path(td) / "cloud-sync.json"
+            cloud_sync.save_cloud_config(
+                "https://example.test/", " tok ", path=path,
+                operator="Zack", device="Front Counter PC")
+            cfg = cloud_sync.load_cloud_config(path=path, env={})
+            self.assertEqual(cfg.operator, "Zack")
+            self.assertEqual(cfg.device, "Front Counter PC")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            # Resaving credentials preserves operator/device labels.
+            cloud_sync.save_cloud_config("https://example.test", "tok2", path=path)
+            cfg2 = cloud_sync.load_cloud_config(path=path, env={})
+            self.assertEqual((cfg2.operator, cfg2.device),
+                             ("Zack", "Front Counter PC"))
+            cfg_env = cloud_sync.load_cloud_config(
+                path=path, env={"BARCODE_SYNC_DEVICE": "Stockroom PC"})
+            self.assertEqual(cfg_env.device, "Stockroom PC")
+            self.assertEqual(cloud_sync._clean_device("Bad <label>*"), "")
+            self.assertEqual(cloud_sync._clean_device("Front Counter PC"),
+                             "Front Counter PC")
+            # _request_json sends both X-Actor (employee/operator) and
+            # X-Device (machine) headers on every call.
+            captured = {}
+
+            def fake_urlopen(req, timeout=None):
+                captured.update(req.headers)
+                return _FakeResponse("{}")
+
+            with mock.patch("urllib.request.urlopen", fake_urlopen):
+                cloud_sync._request_json(cfg, "/api/activity")
+            headers = {k.lower(): v for k, v in captured.items()}
+            self.assertEqual(headers.get("x-actor"), "Zack")
+            self.assertEqual(headers.get("x-device"), "Front Counter PC")
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
 class TestCloudImportAndConfig(unittest.TestCase):
     def test_import_product_additive_then_overwrite(self):
         td = tempfile.mkdtemp()
@@ -1391,6 +1701,37 @@ class FakeCloud:
         row = self.products.get(f"{slug}:{upc}")
         if not row or int(row.get("deleted") or 0):
             raise cloud_sync.CloudSyncError("Product not found.", 404)
+        base_fields = payload.get("base_fields")
+        if isinstance(base_fields, dict) and not payload.get("force"):
+            labels = {"title": "Product name", "brand": "Brand",
+                      "quantity_on_hand": "Quantity on hand"}
+            conflicts = []
+            for field in cloud_agent.EDITABLE_FIELDS:
+                if field not in payload or field not in base_fields:
+                    continue
+                if not cloud_agent._field_equal(field, row.get(field),
+                                                base_fields.get(field)):
+                    conflicts.append({
+                        "field": field,
+                        "label": labels.get(field, field.replace("_", " ").title()),
+                        "base_value": base_fields.get(field),
+                        "current_value": row.get(field) if row.get(field) is not None else "",
+                        "updated_by": row.get("updated_by") or "",
+                        "updated_at": row.get("updated_at") or "",
+                    })
+            if conflicts:
+                raise cloud_sync.CloudConflictError({
+                    "error": "conflict",
+                    "message": "conflict",
+                    "product": dict(row),
+                    "conflicts": conflicts,
+                    "conflict": {
+                        "db_slug": slug, "upc": upc,
+                        "current_rev": int(row.get("rev") or 0),
+                        "updated_by": row.get("updated_by") or "",
+                        "updated_at": row.get("updated_at") or "",
+                    },
+                })
         for field in cloud_agent.EDITABLE_FIELDS:
             if field not in payload:
                 continue
@@ -1888,6 +2229,82 @@ class TestCloudAgent(CloudAgentTestCase):
         db = self.local_db("Chips")
         try:
             self.assertEqual(db.get("111111111111")["quantity_on_hand"], 4)
+        finally:
+            db.close()
+
+
+    def test_background_edit_conflict_keeps_cloud_field_and_saves_safe_fields(self):
+        slug = "chips"
+        self.cloud.add_database(slug, "Chips", 0)
+        seeded = self.seed_local("Chips", "111111111111", qty=2,
+                                 title="Cloud Title", brand="Cloud Brand")
+        self.cloud.seed_from_local(slug, seeded)
+        agent = self.agent()
+        res0 = agent.tick()
+        self.assertTrue(res0["ok"], res0)
+        wrapped = cloud_agent.SyncedInventoryDB(
+            str(cloud_sync.local_db_path(self.registry, slug)), agent,
+            slug, "Chips")
+        try:
+            wrapped.update_fields("111111111111",
+                                  {"title": "Local Title", "brand": "Local Brand"})
+            ops = agent.pending_ops()
+            self.assertEqual(len(ops), 1)
+            self.assertEqual(ops[0]["body"].get("base_fields"),
+                             {"title": "Cloud Title", "brand": "Cloud Brand"})
+            # Another employee changes the title in the cloud first.
+            key = f"{slug}:111111111111"
+            self.cloud.products[key]["title"] = "Boone Title"
+            self.cloud.products[key]["updated_by"] = "Boone"
+            self.cloud.products[key]["rev"] = self.cloud._next_rev()
+            res = agent.tick()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(agent.pending_ops(), [])
+            self.assertEqual(self.cloud.products[key]["title"], "Boone Title")
+            self.assertEqual(self.cloud.products[key]["brand"], "Local Brand")
+            warnings = " ".join(res["flush"]["warnings"])
+            self.assertIn("kept existing Product name (changed by Boone)", warnings)
+            self.assertIn("saving other fields", warnings)
+        finally:
+            wrapped.close()
+        db = self.local_db("Chips")
+        try:
+            local = db.get("111111111111")
+            self.assertEqual(local["title"], "Boone Title")
+            self.assertEqual(local["brand"], "Local Brand")
+        finally:
+            db.close()
+
+    def test_background_edit_conflict_on_only_field_skips_op(self):
+        slug = "chips"
+        self.cloud.add_database(slug, "Chips", 0)
+        seeded = self.seed_local("Chips", "111111111111", qty=2,
+                                 title="Cloud Title", brand="Cloud Brand")
+        self.cloud.seed_from_local(slug, seeded)
+        agent = self.agent()
+        self.assertTrue(agent.tick()["ok"])
+        wrapped = cloud_agent.SyncedInventoryDB(
+            str(cloud_sync.local_db_path(self.registry, slug)), agent,
+            slug, "Chips")
+        try:
+            wrapped.update_fields("111111111111", {"title": "Local Title"})
+            self.assertEqual(agent.pending_ops()[0]["body"].get("base_fields"),
+                             {"title": "Cloud Title"})
+            key = f"{slug}:111111111111"
+            self.cloud.products[key]["title"] = "Boone Title"
+            self.cloud.products[key]["updated_by"] = "Boone"
+            self.cloud.products[key]["rev"] = self.cloud._next_rev()
+            res = agent.tick()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(agent.pending_ops(), [])
+            self.assertEqual(self.cloud.products[key]["title"], "Boone Title")
+            warnings = " ".join(res["flush"]["warnings"])
+            self.assertIn("edit skipped", warnings)
+        finally:
+            wrapped.close()
+        db = self.local_db("Chips")
+        try:
+            self.assertEqual(db.get("111111111111")["title"], "Boone Title")
         finally:
             db.close()
 

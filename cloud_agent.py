@@ -143,24 +143,40 @@ class SyncedInventoryDB(InventoryDB):
                 return rec
         return super().record_scan(code, info, sources, quantity_delta)
 
-    def update_fields(self, code, fields):
+    def update_fields(self, code, fields, base_fields=None):
         if self.agent is None:
             return super().update_fields(code, fields)
         with self.agent.lock:
+            before = super().get(code)
             rec = super().update_fields(code, fields)
             if rec is not None:
                 payload = editable_payload(fields)
                 if payload:
-                    self.agent.enqueue_edit(self.slug, code, payload)
+                    baseline = dict(base_fields) if isinstance(base_fields, dict) \
+                        else {key: (before or {}).get(key) for key in payload}
+                    changed = {
+                        key: value for key, value in payload.items()
+                        if key not in baseline
+                        or not _field_equal(key, baseline.get(key), value)
+                    }
+                    if changed:
+                        send_base = {key: baseline[key] for key in changed
+                                     if key in baseline}
+                        self.agent.enqueue_edit(self.slug, code, changed,
+                                                base_fields=send_base or None)
             return rec
 
     def set_quantity(self, code, quantity):
         if self.agent is None:
             return super().set_quantity(code, quantity)
         with self.agent.lock:
+            before = super().get(code)
             super().set_quantity(code, quantity)
             if self.get(code) is not None:
-                self.agent.enqueue_quantity(self.slug, code, int(quantity))
+                prev_qty = int((before or {}).get("quantity_on_hand") or 0) \
+                    if before is not None else None
+                self.agent.enqueue_quantity(self.slug, code, int(quantity),
+                                            base_quantity=prev_qty)
 
     def delete(self, code):
         if self.agent is None:
@@ -383,7 +399,7 @@ class CloudAgent:
                 f"?db={urllib.parse.quote(db_slug, safe='')}")
 
     def enqueue_edit(self, db_slug: str, upc: str, fields: dict,
-                     kind: str = "edit") -> dict:
+                     kind: str = "edit", base_fields: dict | None = None) -> dict:
         """Queue a cloud product PATCH (field edits / absolute quantity)."""
         with self.lock:
             payload = dict(fields)
@@ -394,6 +410,11 @@ class CloudAgent:
                 merged = bool(any(k != "quantity_on_hand" for k in payload))
                 body = dict(last.get("body") or {})
                 body.update(payload)
+                if base_fields:
+                    merged_base = dict(body.get("base_fields") or {})
+                    for key_name, value in base_fields.items():
+                        merged_base.setdefault(key_name, value)
+                    body["base_fields"] = merged_base
                 last["body"] = body
                 last["kind"] = "edit" if (merged or last.get("kind") == "edit") \
                     else "qty"
@@ -402,6 +423,8 @@ class CloudAgent:
                 self._emit_status()
                 return last
             body = {"db": db_slug, **payload}
+            if base_fields:
+                body["base_fields"] = dict(base_fields)
             op = self._new_op(kind, "PATCH",
                               self._path_product(db_slug, upc), body,
                               db_slug, upc)
@@ -411,10 +434,14 @@ class CloudAgent:
             self._emit_status()
             return op
 
-    def enqueue_quantity(self, db_slug: str, upc: str, quantity: int) -> dict:
+    def enqueue_quantity(self, db_slug: str, upc: str, quantity: int,
+                         base_quantity: int | None = None) -> dict:
+        base = None
+        if base_quantity is not None:
+            base = {"quantity_on_hand": int(base_quantity)}
         return self.enqueue_edit(db_slug, upc,
                                  {"quantity_on_hand": int(quantity)},
-                                 kind="qty")
+                                 kind="qty", base_fields=base)
 
     def enqueue_delete(self, db_slug: str, upc: str) -> dict:
         """Queue a cloud product delete, superseding pending local ops for it."""
@@ -875,15 +902,72 @@ class CloudAgent:
             rid = self._inflight_id
             drop = False
             resp = None
+            retry_safe = None
             try:
                 resp = self._request(op.get("method") or "POST",
                                      op.get("path") or "", op.get("body"))
             except cloud_sync.CloudConflictError as exc:
                 drop = True
                 summary["dropped"] += 1
-                summary["warnings"].append(
-                    f"Cloud conflict for {op.get('kind')} {op.get('upc')} — "
-                    f"skipped: {exc}")
+                data = exc.data or {}
+                conflicts = data.get("conflicts") if isinstance(data, dict) else None
+                if (isinstance(conflicts, list) and conflicts
+                        and op.get("kind") in ("edit", "qty")):
+                    # Per-field default resolution: keep the cloud values for
+                    # the conflicting fields, still apply the fields that did
+                    # not conflict (no base_fields => last write wins for them).
+                    conflict_fields = {
+                        str(c.get("field")) for c in conflicts
+                        if isinstance(c, dict) and c.get("field")
+                    }
+                    body_fields = editable_payload({
+                        key: value for key, value in (op.get("body") or {}).items()
+                        if key in EDITABLE_FIELDS
+                    })
+                    safe = {
+                        key: value for key, value in body_fields.items()
+                        if key not in conflict_fields
+                    }
+                    labels = ", ".join(
+                        str(c.get("label") or str(c.get("field")).replace("_", " "))
+                        for c in conflicts if isinstance(c, dict)
+                    ) or ", ".join(sorted(conflict_fields))
+                    first = conflicts[0] if isinstance(conflicts[0], dict) else {}
+                    who = first.get("updated_by") or \
+                        ((data.get("conflict") or {}).get("updated_by")) or \
+                        "another device"
+                    cloud_prod = data.get("product") or {}
+                    adopt = {
+                        key: cloud_prod.get(key)
+                        for key in conflict_fields
+                        if key in EDITABLE_FIELDS and key in cloud_prod
+                    }
+                    if adopt:
+                        try:
+                            path = cloud_sync.local_db_path(
+                                self.registry, str(op.get("db_slug") or ""))
+                            if path.is_file():
+                                db = InventoryDB(str(path))
+                                try:
+                                    db.update_fields(str(op.get("upc") or ""), adopt)
+                                finally:
+                                    db.close()
+                        except (sqlite3.Error, OSError, ValueError):
+                            pass
+                    if safe:
+                        retry_safe = (str(op.get("db_slug") or ""),
+                                      str(op.get("upc") or ""), safe)
+                        summary["warnings"].append(
+                            f"Cloud conflict for {op.get('upc')}: kept existing "
+                            f"{labels} (changed by {who}); saving other fields")
+                    else:
+                        summary["warnings"].append(
+                            f"Cloud conflict for {op.get('upc')}: kept existing "
+                            f"{labels} (changed by {who}); {op.get('kind')} skipped")
+                else:
+                    summary["warnings"].append(
+                        f"Cloud conflict for {op.get('kind')} {op.get('upc')} — "
+                        f"skipped: {exc}")
             except cloud_sync.CloudSyncError as exc:
                 status = int(getattr(exc, "status", 0) or 0)
                 if status in (401, 403):
@@ -930,6 +1014,10 @@ class CloudAgent:
             with self.lock:
                 self._inflight_id = ""
             self._remove_op(rid)
+            if retry_safe:
+                retry_db, retry_upc, retry_fields = retry_safe
+                self.enqueue_edit(retry_db, retry_upc, retry_fields)
+                continue
             if drop:
                 continue
             summary["flushed"] += 1

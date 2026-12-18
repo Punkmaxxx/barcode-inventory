@@ -56,9 +56,11 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
   desktop into a cloud-database client like the web app: cloud data mirrors
   into `databases/live-mirror/`, scans and edits go straight to the shared
   cloud D1 database, a background refresh runs every 30 seconds, and
-  optimistic conflict alerts appear when an item was edited/added on another
-  device (Keep existing data vs Force this add/edit). Turning Live Mode OFF
-  returns to the untouched local databases.
+  per-field conflict notices appear when the same field was edited/added on
+  another device: edits to different fields merge cleanly, while conflicting
+  fields are listed with your value, their value and editor (Keep existing
+  data vs Force this add/edit). Turning Live Mode OFF returns to the
+  untouched local databases.
 - **Background cloud sync (auto-pull + outbox)** — in the default local mode,
   when cloud sync is configured (`cloud-sync.json`), the app keeps the local
   catalog in step with the shared cloud automatically: every 30 seconds it
@@ -361,7 +363,10 @@ cloud catalog served by `https://spoiled-rotten.date`:
 - **Configuration:** the dialog stores the cloud URL + sync token in the
   git-ignored `cloud-sync.json` (mode `0600`) next to the script; see
   `cloud-sync.example.json`. Environment overrides:
-  `BARCODE_SYNC_URL`, `BARCODE_SYNC_TOKEN`, `BARCODE_SYNC_CONFIG`.
+  `BARCODE_SYNC_URL`, `BARCODE_SYNC_TOKEN`, `BARCODE_SYNC_CONFIG`,
+  `BARCODE_SYNC_ACTOR` (employee/operator label, `X-Actor`),
+  `BARCODE_SYNC_DEVICE` (device/machine label, `X-Device`; defaults to the
+  computer hostname). Both labels appear in the cloud activity log.
 - **What is sent:** local database metadata + product rows in batches of 80
   via `POST /api/sync/inventory/add` (additive server-side only), and cloud
   data via `GET /api/sync/inventory/export`. Additive writes use
@@ -402,15 +407,21 @@ Press **Live Mode** on the top toolbar to switch into cloud-client mode:
   queued lookups) unless a dialog is open; other devices' additions and edits
   appear automatically.
 - **Conflict alerts:** if the server returns HTTP 409 (`conflict`), a modal
-  alert says the item is being edited/added elsewhere and shows the other
-  device's values. Choose **Keep existing data** (default; adopts the server
-  row and drops the local change) or **Force this add/edit** (retries with
-  `force:true` + the latest revision). Same behavior covers simultaneous
-  scanner additions of the same new UPC.
-- Attribution: cloud requests carry `X-Actor` from `"operator"` in
-  `cloud-sync.json` (env `BARCODE_SYNC_ACTOR`; defaults to `desktop-sync`);
-  set e.g. `"operator": "Main Desktop"` per machine. The machine uses the
-  admin `SYNC_TOKEN`; per-employee accounts/roles apply to the web tools.
+  alert says the item is being edited/added elsewhere and lists each
+  conflicting field (yours vs theirs, editor, time). Only changed fields are
+  sent with `base_fields` baselines, so another device's edit to an unrelated
+  field merges automatically (the save notice reports it). Choose **Keep
+  existing data** (default; keeps the other device's values for conflicting
+  fields, adopts the server row and still saves your non-conflicting fields)
+  or **Force this add/edit** (retries with `force:true` + the latest
+  revision). Same behavior covers simultaneous scanner additions of the same
+  new UPC; known-product scans increment atomically without a base rev.
+- Attribution/device labels: cloud requests carry `X-Actor` from `"operator"`
+  in `cloud-sync.json` (env `BARCODE_SYNC_ACTOR`; defaults to `desktop-sync`)
+  and `X-Device` from `"device"` (env `BARCODE_SYNC_DEVICE`; defaults to the
+  hostname). Set e.g. `"operator": "Zack"` and `"device": "Front counter PC"`
+  per machine. The machine uses the admin `SYNC_TOKEN`; per-employee
+  accounts/roles apply to the web tools.
 - Database/category management and manual Sync Data are disabled while Live
   Mode is on; exit Live Mode to return to local SQLite. The button turns green
   (`Live Mode: ON`) and the window title appends `LIVE MODE`.
@@ -442,12 +453,18 @@ participating in the shared multi-user cloud without manual clicks:
   replayed in order through the cloud's existing mutation endpoints
   (`POST /api/inventory/scan` atomic increment without a base revision,
   `PATCH/DELETE /api/inventory/products/:upc?db=`, `op_id` dedupe server
-  side). Repeated scans of the same UPC coalesce into one delta; deleting an
+  side). Product field edits record only the changed fields plus their
+  original `base_fields` baselines; if another device changed the same field,
+  the outbox keeps the cloud value for the conflicting field (adopts it
+  locally), replays any non-conflicting fields, and logs an Activity warning;
+  edits to different fields merge. Repeated scans of the same UPC coalesce
+  into one delta; deleting an
   item supersedes its queued scan/edit ops. Offline or 5xx failures keep the
   queue and retry with backoff across app restarts; a 401/403 keeps the queue
   and shows an auth warning (fix the token in Sync Data); explicit 4xx
   rejections or rows deleted on the cloud are dropped with an Activity Log
-  warning. Desktop changes carry `X-Actor` (`operator` in `cloud-sync.json`).
+  warning. Desktop changes carry `X-Actor` (`operator`) + `X-Device`
+  (`device`) labels from `cloud-sync.json`.
 - **Status and coordination:** the header shows a compact `Cloud sync: …`
   badge (synced time, queued count, offline/auth error). The adapter pauses
   while manual **Sync Data** runs (from its worker thread) and while **Live
@@ -489,7 +506,7 @@ to the SQLite databases and are git-ignored with the rest of `databases/`.
 ## Tests
 
 ```bash
-python3 -m unittest test_inventory -v   # 90 offline tests (also runs under pytest if installed)
+python3 -m unittest test_inventory -v   # 101 offline tests, incl. mocked-HTTP lookup mapping (also runs under pytest if installed)
 ```
 
 ## Troubleshooting

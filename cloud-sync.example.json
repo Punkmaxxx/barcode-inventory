@@ -1,4 +1,6 @@
 {
   "url": "https://spoiled-rotten.date",
-  "token": "paste-sync-token-here"
+  "token": "paste-sync-token-here",
+  "operator": "Your name (or desktop label)",
+  "device": "Front counter PC"
 }

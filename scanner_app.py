@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import inspect
 import io
 import json
 import queue
@@ -465,6 +466,42 @@ class DetailPopover(tk.Toplevel):
             fields["nutriments"] = ""
         return fields, ""
 
+    @classmethod
+    def _values_differ(cls, key: str, first, second) -> bool:
+        if key in cls.PRICE_FIELDS:
+            def norm(v):
+                if v is None or str(v).strip() == "":
+                    return None
+                try:
+                    return round(float(v), 6)
+                except (TypeError, ValueError):
+                    return str(v)
+            x, y = norm(first), norm(second)
+            if x is None or y is None:
+                return x != y
+            if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+                return abs(x - y) >= 1e-9
+            return x != y
+        if key == "quantity_on_hand":
+            try:
+                return int(first or 0) != int(second or 0)
+            except (TypeError, ValueError):
+                return True
+        return str(first if first is not None else "").strip() != \
+            str(second if second is not None else "").strip()
+
+    def _call_on_save(self, fields: dict, base_fields: dict):
+        """Call on_save with base_fields when the callback supports it."""
+        try:
+            params = inspect.signature(self.on_save).parameters
+        except (TypeError, ValueError):
+            params = {}
+        supports = "base_fields" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if supports:
+            return self.on_save(self.row["upc"], fields, base_fields=base_fields)
+        return self.on_save(self.row["upc"], fields)
+
     def _save(self) -> None:
         """Validate the form and persist it through the on_save callback."""
         fields, error = self._collect_fields()
@@ -473,7 +510,17 @@ class DetailPopover(tk.Toplevel):
             return
         if self.on_save is None:
             return
-        ok, result = self.on_save(self.row["upc"], fields)
+        changed = {}
+        base_fields = {}
+        for key, value in fields.items():
+            old = self.row.get(key)
+            if self._values_differ(key, value, old):
+                changed[key] = value
+                base_fields[key] = old
+        if not changed:
+            self.status_label.configure(text="No changes to save.")
+            return
+        ok, result = self._call_on_save(changed, base_fields)
         if not ok:
             messagebox.showerror("Edit product", str(result), parent=self)
             return
@@ -1328,10 +1375,29 @@ class LiveConflictDialog(tk.Toplevel):
             bits.append(f"rev {c.get('expected_rev')} → {c.get('current_rev')}")
         tk.Label(outer, text=" · ".join(bits), font=MAC["font"] + (10,),
                  fg=MAC["secondary"], bg=MAC["card"], anchor="w",
-                 wraplength=520, justify="left").pack(fill="x", pady=(0, 10))
+                 wraplength=520, justify="left").pack(fill="x", pady=(0, 6))
+        conflicts = self.data.get("conflicts")
+        if isinstance(conflicts, list) and conflicts:
+            lines = []
+            for item in conflicts:
+                if not isinstance(item, dict):
+                    continue
+                label = item.get("label") or str(item.get("field") or "").replace("_", " ")
+                yours = item.get("base_value")
+                theirs = item.get("current_value")
+                who = item.get("updated_by") or ""
+                lines.append(
+                    f"• {label}: yours “{yours if yours is not None else '—'}” · "
+                    f"theirs “{theirs if theirs is not None else '—'}”"
+                    + (f" · {who}" if who else ""))
+            if lines:
+                tk.Label(outer, text="\n".join(lines), font=MAC["font"] + (10,),
+                         fg=MAC["text"], bg=MAC["card"], anchor="w",
+                         wraplength=520, justify="left").pack(fill="x", pady=(0, 8))
         tk.Label(outer,
-                 text="Keep existing/conflicting data discards your change and adopts the "
-                      "other device's data. Force this add/edit overwrites with your change.",
+                 text="Keep existing data keeps the other device's values for the "
+                      "conflicting field(s) and saves your other changes. Force this "
+                      "add/edit overwrites the conflicting field(s) with your change.",
                  font=MAC["font"] + (10,), fg=MAC["secondary"], bg=MAC["card"],
                  anchor="w", wraplength=520, justify="left").pack(fill="x", pady=(0, 10))
         btns = tk.Frame(outer, bg=MAC["card"])
@@ -1381,8 +1447,8 @@ class LiveInventoryDB(InventoryDB):
         super().__init__(path)
         self.app = app
 
-    def update_fields(self, code, fields):
-        return self.app._live_update_fields(code, fields)
+    def update_fields(self, code, fields, base_fields=None):
+        return self.app._live_update_fields(code, fields, base_fields=base_fields)
 
     def set_quantity(self, code, quantity):
         return self.app._live_set_quantity(code, quantity)
@@ -2420,9 +2486,10 @@ class ScannerApp:
             payload = {
                 "db": item["db"], "upc": item["code"], "quantity_delta": 1,
                 "audit": bool(item.get("audit")),
-                "base_rev": int(item.get("base_rev") or 0),
                 "op_id": item["op_id"],
             }
+            if item.get("new_upc") or item.get("force"):
+                payload["base_rev"] = int(item.get("base_rev") or 0)
             if item.get("force"):
                 payload["force"] = True
             data = None
@@ -2470,32 +2537,90 @@ class ScannerApp:
             except Exception:
                 pass
 
-    def _live_update_fields(self, code: str, fields: dict):
+    def _live_update_fields(self, code: str, fields: dict, base_fields=None):
         cfg = self._live_cfg
         slug = self._current_slug()
         row = self.db.get(code) or {}
+        payload_fields = dict(fields)
+        baseline = dict(base_fields) if isinstance(base_fields, dict) else {
+            key: row.get(key) for key in payload_fields}
         base_rev = int(row.get("rev") or 0)
         path = (f"/api/inventory/products/{urllib.parse.quote(code, safe='')}"
                 f"?db={urllib.parse.quote(slug, safe='')}")
-        for attempt in range(2):
-            payload = dict(fields)
+        force = False
+        for _attempt in range(3):
+            payload = dict(payload_fields)
             payload["op_id"] = self._live_op_id("edit")
             payload["base_rev"] = base_rev
-            if attempt == 1:
+            if not force:
+                payload["base_fields"] = {
+                    key: baseline.get(key) for key in payload_fields
+                    if key in baseline}
+            if force:
                 payload["force"] = True
             try:
                 data = cloud_sync.live_request(cfg, "PATCH", path, payload, timeout=20)
             except cloud_sync.CloudConflictError as exc:
+                data = exc.data or {}
                 self._live_resolving = True
-                choice = self._live_show_conflict(exc.data)
+                choice = self._live_show_conflict(data)
                 self._live_resolving = False
+                conflicts = data.get("conflicts") if isinstance(
+                    data.get("conflicts"), list) else []
+                first = conflicts[0] if conflicts and isinstance(
+                    conflicts[0], dict) else {}
+                c = data.get("conflict") or {}
+                who = first.get("updated_by") or c.get("updated_by") or \
+                    "another device"
+                labels = ", ".join(
+                    str(item.get("label") or str(item.get("field") or "").replace("_", " "))
+                    for item in conflicts if isinstance(item, dict)
+                ) or "this item"
                 if choice == "force":
-                    base_rev = int((exc.data.get("conflict") or {}).get("current_rev") or 0)
+                    base_rev = int(c.get("current_rev") or 0)
+                    force = True
                     continue
-                prod = (exc.data or {}).get("product") or {}
+                if conflicts:
+                    conflict_fields = {
+                        str(item.get("field")) for item in conflicts
+                        if isinstance(item, dict) and item.get("field")
+                    }
+                    safe = {
+                        key: value for key, value in payload_fields.items()
+                        if key not in conflict_fields
+                    }
+                    cloud_prod = data.get("product") or {}
+                    if safe:
+                        safe_payload = dict(safe)
+                        safe_payload["op_id"] = self._live_op_id("edit")
+                        safe_payload["base_rev"] = int(c.get("current_rev") or 0)
+                        prod = cloud_prod
+                        try:
+                            retry = cloud_sync.live_request(
+                                cfg, "PATCH", path, safe_payload, timeout=20)
+                            prod = retry.get("product") or prod
+                        except cloud_sync.CloudSyncError as err2:
+                            self._log(
+                                f"Live Mode: {code} — kept existing {labels} "
+                                f"(changed by {who}); other fields not saved: {err2}")
+                            if prod:
+                                self._mirror_import(slug, prod)
+                            return self.db.get(code) or prod
+                        if prod:
+                            self._mirror_import(slug, prod)
+                        self._log(
+                            f"Live Mode: {code} — kept existing {labels} "
+                            f"(changed by {who}); saved other fields")
+                        return self.db.get(code) or prod
+                    if cloud_prod:
+                        self._mirror_import(slug, cloud_prod)
+                    self._log(
+                        f"Live Mode: kept existing {labels} for {code} "
+                        f"(changed by {who})")
+                    return self.db.get(code) or cloud_prod
+                prod = data.get("product") or {}
                 if prod:
                     self._mirror_import(slug, prod)
-                who = ((exc.data or {}).get("conflict") or {}).get("updated_by") or "another device"
                 self._log(f"Live Mode: kept existing data for {code} (changed by {who})")
                 return self.db.get(code) or prod
             except cloud_sync.CloudSyncError as exc:
@@ -2504,9 +2629,17 @@ class ScannerApp:
             prod = data.get("product") or {}
             if prod:
                 self._mirror_import(slug, prod)
+            notices = data.get("notices") if isinstance(
+                data.get("notices"), list) else []
+            extra = ""
+            if notices:
+                extra = " · also changed elsewhere: " + ", ".join(
+                    f"{n.get('label') or n.get('field')}"
+                    + (f" by {n.get('updated_by')}" if n.get("updated_by") else "")
+                    for n in notices if isinstance(n, dict))
             self._log(f"{code}: live edit saved" +
                       (f" (by {prod.get('updated_by')})" if prod.get("updated_by") else "") +
-                      (" [forced]" if attempt == 1 else ""))
+                      (" [forced]" if force else "") + extra)
             return prod
         return row
 
@@ -2585,6 +2718,7 @@ class ScannerApp:
         item = {
             "code": code, "db": self._current_slug(), "audit": bool(self.audit_mode),
             "base_rev": int(existing.get("rev") or 0) if existing else 0,
+            "new_upc": existing is None and not self.audit_mode,
             "op_id": self._live_op_id("scan"), "cfg": self._live_cfg,
             "label": self.label,
         }
@@ -3435,7 +3569,8 @@ class ScannerApp:
                       on_save=self._save_product,
                       categories=self.category_reg.list_categories())
 
-    def _save_product(self, upc: str, fields: dict) -> tuple[bool, object]:
+    def _save_product(self, upc: str, fields: dict,
+                      base_fields: dict | None = None) -> tuple[bool, object]:
         """Persist edited fields from the details dialog: (ok, row|error)."""
         before = self.db.get(upc)
         if before is None:
@@ -3444,7 +3579,7 @@ class ScannerApp:
         if category and category not in self.category_reg.list_categories():
             return False, "Choose a category from the preset list."
         try:
-            row = self.db.update_fields(upc, fields)
+            row = self.db.update_fields(upc, fields, base_fields=base_fields)
         except ValueError as exc:
             return False, str(exc)
         if row is None:
