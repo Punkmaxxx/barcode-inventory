@@ -43,6 +43,13 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
   counting doesn't lose figures. Unseen UPCs are skipped (use Audit catalog to
   add them). Mutually exclusive with Audit catalog; stays ON across database
   switches/new databases.
+- **Sync Data (top toolbar button)** — opens a dialog to sync this computer's
+  local catalog copy with the shared cloud catalog (`https://spoiled-rotten.date`):
+  add local new items to cloud only, bring cloud new items into local only,
+  merge both ways (recommended additive merge), or wipe local (after automatic
+  backup) and refresh from the cloud copy. Additive sync never overwrites
+  existing rows/quantities, so multiple employees can use the system at once.
+  Audit buttons now live on their own row below the database selector.
 - **Resilient lookups** — unknown/new UPCs are written into the database
   immediately as `lookup_status = not_found` with their quantity, then
   enriched when the online lookup finishes; nothing can be lost while
@@ -316,6 +323,39 @@ Unknown UPCs are skipped with a log message (add them in Audit catalog mode).
 Audit inventory and Audit catalog are mutually exclusive and the mode persists
 across database switches/new databases.
 
+## Sync Data (computer ↔ shared cloud catalog)
+
+The **Sync Data** button on the top toolbar (next to the database selector)
+opens a modal asking how the local catalog copy should sync with the shared
+cloud catalog served by `https://spoiled-rotten.date`:
+
+| Mode | Effect |
+|---|---|
+| **Merge both ways (recommended)** | Add local new items/databases/categories to cloud (missing rows only), then bring cloud new items into local. Existing items and quantities on either side are never overwritten. |
+| **Add local new items to cloud only** | Upload rows/databases present locally but missing from cloud. Existing cloud rows (including quantities and soft-deleted tombstones) are skipped. |
+| **Bring cloud new items into local only** | Download active cloud rows/databases missing locally. Existing local rows are preserved. |
+| **Wipe local & refresh from cloud** | Back up `databases/*.db`, `order.json`, `categories.json` to `databases/backups/sync-refresh-<timestamp>/`, then completely replace the local catalog with the active cloud copy. Cloud is untouched. |
+
+- **Configuration:** the dialog stores the cloud URL + sync token in the
+  git-ignored `cloud-sync.json` (mode `0600`) next to the script; see
+  `cloud-sync.example.json`. Environment overrides:
+  `BARCODE_SYNC_URL`, `BARCODE_SYNC_TOKEN`, `BARCODE_SYNC_CONFIG`.
+- **What is sent:** local database metadata + product rows in batches of 80
+  via `POST /api/sync/inventory/add` (additive server-side only), and cloud
+  data via `GET /api/sync/inventory/export`. Additive writes use
+  `INSERT OR IGNORE` / `ON CONFLICT DO NOTHING`, so they are safe while other
+  employees are scanning/editing; a local copy with stale quantities cannot
+  overwrite cloud values.
+- **Multi-user rule:** the inventory app, spoilage app, and shared D1
+  database are intended for multiple employees at once. Web apps refresh
+  cloud state every 30 seconds; cloud scan writes use an atomic SQLite
+  `INSERT ... ON CONFLICT DO UPDATE` so concurrent scans of the same new UPC
+  cannot collide or lose counts. Desktop Sync Data is manual/additive; a
+  background desktop auto-sync/outbox adapter is still a future enhancement.
+- **Testing:** desktop cloud-sync client lives in `cloud_sync.py`; local
+  `cloud_sync` tests use temporary registries, and the Sync Data dialog runs
+  network I/O on a worker thread with a queue polled by Tk's `after`.
+
 ## Database schema (`products` table, SQLite)
 
 `upc` (PK) · `title` · `brand` · `manufacturer` · `description` ·
@@ -333,7 +373,8 @@ after switching databases or restarting the app.
 
 | File | Purpose |
 |---|---|
-| `scanner_app.py` | Tkinter GUI: scanner-burst detection, product table, `DetailPopover` (macOS-style details popup), database switching, export |
+| `scanner_app.py` | Tkinter GUI: scanner-burst detection, product table, `DetailPopover` (macOS-style details popup), database switching, Audit modes, Sync Data dialog, export |
+| `cloud_sync.py` | Desktop ↔ shared D1 catalog sync (additive push/pull, merge, backed-up wipe refresh) |
 | `barcode_scanner.py` | Terminal CLI: interactive scanning, one-shot mode, export/stats |
 | `inventory_db.py` | SQLite layer + UPCitemdb/Open Food Facts lookup + GTIN validation |
 | `test_inventory.py` | Offline unit tests (validation, burst detection, DB behaviour) |
@@ -342,7 +383,7 @@ after switching databases or restarting the app.
 ## Tests
 
 ```bash
-python3 -m unittest test_inventory -v   # also runs under pytest if installed
+python3 -m unittest test_inventory -v   # 79 offline tests (also runs under pytest if installed)
 ```
 
 ## Troubleshooting

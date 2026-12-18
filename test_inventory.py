@@ -1000,5 +1000,60 @@ class TestPendingLookupQueue(DbTestCase):
         self.assertEqual(self.db.pending_lookups(), [])
 
 
+class TestCloudImportAndConfig(unittest.TestCase):
+    def test_import_product_additive_then_overwrite(self):
+        td = tempfile.mkdtemp()
+        try:
+            db = InventoryDB(str(Path(td) / "import.db"))
+            row = {"upc": "111111111111", "title": "Cloud Item", "brand": "CloudBrand",
+                   "quantity_on_hand": 7, "lookup_status": "found",
+                   "lookup_sources": "seed", "created_at": "2026-01-01T00:00:00Z",
+                   "updated_at": "2026-01-01T00:00:00Z"}
+            self.assertEqual(db.import_product(row, overwrite=False), "added")
+            self.assertEqual(db.get("111111111111")["title"], "Cloud Item")
+            self.assertEqual(db.get("111111111111")["quantity_on_hand"], 7)
+            row2 = dict(row, title="Local Stale", quantity_on_hand=1)
+            self.assertEqual(db.import_product(row2, overwrite=False), "skipped")
+            self.assertEqual(db.get("111111111111")["title"], "Cloud Item")
+            self.assertEqual(db.get("111111111111")["quantity_on_hand"], 7)
+            self.assertEqual(db.import_product(row2, overwrite=True), "updated")
+            self.assertEqual(db.get("111111111111")["title"], "Local Stale")
+            self.assertEqual(db.get("111111111111")["quantity_on_hand"], 1)
+            db.close()
+        finally:
+            import shutil
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_cloud_config_roundtrip_and_env_overrides(self):
+        import cloud_sync
+        td = tempfile.mkdtemp()
+        try:
+            path = Path(td) / "cloud-sync.json"
+            cloud_sync.save_cloud_config("https://example.test/", " tok-secret ", path=path)
+            cfg = cloud_sync.load_cloud_config(path=path, env={})
+            self.assertEqual(cfg.url, "https://example.test")
+            self.assertEqual(cfg.token, "tok-secret")
+            self.assertTrue(cfg.configured)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            cfg2 = cloud_sync.load_cloud_config(
+                path=path, env={"BARCODE_SYNC_URL": "https://env.test",
+                                "BARCODE_SYNC_TOKEN": "env-tok"})
+            self.assertEqual((cfg2.url, cfg2.token), ("https://env.test", "env-tok"))
+        finally:
+            import shutil
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_fresh_base_dir_created_for_cloud_import(self):
+        td = tempfile.mkdtemp()
+        try:
+            db_path = Path(td) / "newdir" / "fresh.db"
+            db = InventoryDB(str(db_path))
+            db.close()
+            self.assertTrue(db_path.is_file())
+        finally:
+            import shutil
+            shutil.rmtree(td, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1245,6 +1245,7 @@ class InventoryDB:
         self.path = str(path)
         # RLock: record_scan() holds the lock while calling get().
         self._lock = threading.RLock()
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -1366,6 +1367,57 @@ class InventoryDB:
             cur = self.conn.execute("DELETE FROM pending_lookups")
             self.conn.commit()
             return max(0, cur.rowcount)
+
+    def import_product(self, rec: dict, overwrite: bool = False) -> str:
+        """Import a product row from a cloud export (additive by default).
+
+        Returns 'added', 'updated' (overwrite=True), or 'skipped' when the
+        UPC already exists and overwrite is False. Preserves all lookup
+        metadata, quantities and timestamps from the import record.
+        """
+        code = str(rec.get("upc") or "").strip()
+        if not code:
+            return "skipped"
+        with self._lock:
+            exists = self.conn.execute(
+                "SELECT 1 FROM products WHERE upc = ?", (code,)).fetchone()
+            if exists and not overwrite:
+                return "skipped"
+            vals: list = []
+            for field in ALL_FIELDS:
+                v = rec.get(field)
+                if field == "upc":
+                    vals.append(code)
+                elif field in ("lowest_price", "highest_price"):
+                    if v is None or v == "":
+                        vals.append(None)
+                    else:
+                        try:
+                            vals.append(float(v))
+                        except (TypeError, ValueError):
+                            vals.append(None)
+                elif field == "quantity_on_hand":
+                    try:
+                        vals.append(max(0, int(v or 0)))
+                    except (TypeError, ValueError):
+                        vals.append(0)
+                elif field == "lookup_status":
+                    vals.append("found" if v == "found" else "not_found")
+                else:
+                    vals.append("" if v is None else str(v))
+            cols = ", ".join(ALL_FIELDS)
+            placeholders = ", ".join("?" for _ in ALL_FIELDS)
+            if overwrite:
+                updates = ", ".join(f"{f} = excluded.{f}" for f in ALL_FIELDS if f != "upc")
+                sql = (f"INSERT INTO products ({cols}) VALUES ({placeholders}) "
+                       f"ON CONFLICT(upc) DO UPDATE SET {updates}")
+            else:
+                sql = f"INSERT OR IGNORE INTO products ({cols}) VALUES ({placeholders})"
+            self.conn.execute(sql, vals)
+            self.conn.commit()
+        if exists:
+            return "updated"
+        return "added"
 
     def set_quantity(self, code: str, quantity: int) -> None:
         with self._lock:

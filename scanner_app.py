@@ -33,6 +33,8 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
+
+import cloud_sync
 import tkinter.font as tkfont
 
 from inventory_db import (ALL_FIELDS, DEFAULT_CATEGORIES,
@@ -1039,6 +1041,232 @@ class InventoryAuditDialog(tk.Toplevel):
                 pass
 
 
+# ── Sync Data dialog ──────────────────────────────────────────────────
+
+class SyncDataDialog(tk.Toplevel):
+    """Ask how the local catalog copy should sync with the cloud catalog."""
+
+    MODES = (
+        ("merge", "Merge both ways (recommended)",
+         "Add local new items to the cloud AND bring cloud new items into local. "
+         "Existing items are never overwritten and cloud quantities are untouched."),
+        ("push", "Add local new items to cloud only",
+         "Upload items/databases present in your local copy but missing from the cloud. "
+         "Existing cloud items and quantities are not changed."),
+        ("pull", "Bring cloud new items into local only",
+         "Download items/databases scanned on another device that are missing locally. "
+         "Existing local items and quantities are not changed."),
+        ("wipe", "Wipe local & refresh from cloud",
+         "Back up local database files, then completely replace the local catalog with "
+         "the cloud copy (recovery/corruption or fresh device setup). Cloud is untouched."),
+    )
+
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app = app
+        self._running = False
+        self._closed = False
+        self._events = queue.Queue()
+        self._poll_id = None
+        cfg = cloud_sync.load_cloud_config()
+        self.title("Sync Data")
+        self.configure(bg=MAC["card"])
+        self.transient(app.root)
+        self.resizable(False, False)
+
+        outer = tk.Frame(self, bg=MAC["card"], padx=22, pady=16)
+        outer.pack(fill="both", expand=True)
+        tk.Label(outer, text="Sync Data", font=MAC["font"] + (16, "bold"),
+                 fg=MAC["text"], bg=MAC["card"], anchor="w").pack(fill="x")
+        tk.Label(outer,
+                 text="How do you want to sync this computer's catalog copy with the cloud catalog?",
+                 font=MAC["font"] + (11,), fg=MAC["secondary"], bg=MAC["card"],
+                 anchor="w").pack(fill="x", pady=(2, 10))
+
+        self.mode_var = tk.StringVar(value="merge")
+        for value, title, desc in self.MODES:
+            row = tk.Frame(outer, bg=MAC["card"])
+            row.pack(fill="x", pady=(0, 7))
+            rb = tk.Radiobutton(
+                row, text=title, variable=self.mode_var, value=value,
+                font=MAC["font"] + (12, "bold"), fg=MAC["text"], bg=MAC["card"],
+                activebackground=MAC["card"], selectcolor=MAC["card"],
+                anchor="w", cursor="hand2")
+            rb.pack(fill="x")
+            tk.Label(row, text=desc, font=MAC["font"] + (10,),
+                     fg=MAC["secondary"], bg=MAC["card"], anchor="w",
+                     justify="left", wraplength=560).pack(fill="x", padx=(24, 0))
+
+        conn = tk.Frame(outer, bg=MAC["card"])
+        conn.pack(fill="x", pady=(8, 2))
+        tk.Label(conn, text="Cloud URL:", font=MAC["font"] + (10,),
+                 fg=MAC["secondary"], bg=MAC["card"]).grid(row=0, column=0, sticky="w")
+        self.url_var = tk.StringVar(value=cfg.url or cloud_sync.DEFAULT_CLOUD_URL)
+        tk.Entry(conn, textvariable=self.url_var, font=MAC["font"] + (11,),
+                 width=42).grid(row=0, column=1, sticky="we", padx=(8, 0))
+        tk.Label(conn, text="Sync token:", font=MAC["font"] + (10,),
+                 fg=MAC["secondary"], bg=MAC["card"]).grid(row=1, column=0,
+                                                           sticky="w", pady=(6, 0))
+        self.token_var = tk.StringVar(value=cfg.token)
+        tk.Entry(conn, textvariable=self.token_var, show="•",
+                 font=MAC["font"] + (11,), width=42).grid(row=1, column=1,
+                                                          sticky="we", padx=(8, 0), pady=(6, 0))
+        tk.Label(conn,
+                 text="Stored only in the git-ignored cloud-sync.json (mode 0600) for this computer.",
+                 font=MAC["font"] + (9,), fg=MAC["tertiary"], bg=MAC["card"],
+                 anchor="w").grid(row=2, column=1, sticky="w", padx=(8, 0), pady=(2, 0))
+
+        self.status_var = tk.StringVar(value="Ready.")
+        tk.Label(outer, textvariable=self.status_var, font=MAC["font"] + (10,),
+                 fg=MAC["text"], bg=MAC["card"], anchor="w", justify="left",
+                 wraplength=600).pack(fill="x", pady=(10, 0))
+        self.error_var = tk.StringVar(value="")
+        tk.Label(outer, textvariable=self.error_var, font=MAC["font"] + (10,),
+                 fg=MAC["orange"], bg=MAC["card"], anchor="w", justify="left",
+                 wraplength=600).pack(fill="x", pady=(2, 8))
+
+        btns = tk.Frame(outer, bg=MAC["card"])
+        btns.pack(fill="x")
+        self.close_btn = tk.Button(
+            btns, text="Close", command=self.destroy,
+            font=MAC["font"] + (11,), bg=MAC["separator"], fg=MAC["text"],
+            relief="flat", borderwidth=0, padx=14, pady=4, cursor="hand2")
+        self.close_btn.pack(side="right", padx=(6, 0))
+        self.run_btn = tk.Button(
+            btns, text="Run Sync", command=self._run,
+            font=MAC["font"] + (11, "bold"), bg=MAC["accent"], fg="white",
+            relief="flat", borderwidth=0, padx=16, pady=4, cursor="hand2")
+        self.run_btn.pack(side="right")
+
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.update_idletasks()
+        try:
+            x = app.root.winfo_rootx() + max(
+                0, (app.root.winfo_width() - self.winfo_reqwidth()) // 2)
+            y = app.root.winfo_rooty() + max(
+                0, (app.root.winfo_height() - self.winfo_reqheight()) // 3)
+            self.geometry(f"+{x}+{y}")
+        except tk.TclError:
+            pass
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+
+    def _set_status(self, text: str) -> None:
+        try:
+            self.status_var.set(text)
+        except tk.TclError:
+            pass
+
+    def destroy(self) -> None:
+        self._closed = True
+        if self._poll_id:
+            try:
+                self.after_cancel(self._poll_id)
+            except Exception:
+                pass
+            self._poll_id = None
+        if getattr(self.app, "_sync_data_dialog", None) is self:
+            self.app._sync_data_dialog = None
+        super().destroy()
+
+    def _poll_events(self) -> None:
+        self._poll_id = None
+        if self._closed:
+            return
+        done = False
+        try:
+            while True:
+                ev = self._events.get_nowait()
+                if not ev:
+                    continue
+                kind = ev[0]
+                if kind == "status":
+                    self._set_status(str(ev[1]))
+                elif kind == "done":
+                    done = True
+                    self._done(ev[1], ev[2], ev[3])
+        except queue.Empty:
+            pass
+        except tk.TclError:
+            return
+        if not done and not self._closed:
+            try:
+                self._poll_id = self.after(40, self._poll_events)
+            except tk.TclError:
+                pass
+
+    def _run(self) -> None:
+        if self._running:
+            return
+        url = self.url_var.get().strip().rstrip("/")
+        token = self.token_var.get().strip()
+        if not url or not token:
+            self.error_var.set("Enter the cloud URL and sync token first.")
+            return
+        mode = self.mode_var.get()
+        if mode == "wipe":
+            if not messagebox.askyesno(
+                    "Wipe local & refresh",
+                    "Back up all local databases, then completely replace the local "
+                    "catalog with the cloud copy?\n\nCloud data is not affected.",
+                    parent=self):
+                return
+        try:
+            cloud_sync.save_cloud_config(url, token)
+        except OSError as exc:
+            self.error_var.set(f"Could not save cloud sync settings: {exc}")
+            return
+        cfg = cloud_sync.CloudConfig(url=url, token=token)
+        self.error_var.set("")
+        self._running = True
+        self.run_btn.configure(state="disabled")
+        self.close_btn.configure(state="disabled")
+        self._set_status("Starting sync…")
+        if mode == "wipe":
+            self.app._cloud_sync_before_wipe()
+        threading.Thread(target=self._worker, args=(mode, cfg), daemon=True).start()
+        self._poll_id = self.after(40, self._poll_events)
+
+    def _worker(self, mode: str, cfg) -> None:
+        progress = lambda msg: self._events.put(("status", msg))
+        try:
+            if mode == "push":
+                result = cloud_sync.push_local_additions(self.app.registry, cfg, progress=progress)
+            elif mode == "pull":
+                result = cloud_sync.pull_cloud_additions(self.app.registry, cfg, progress=progress)
+            elif mode == "merge":
+                result = cloud_sync.merge_catalogs(self.app.registry, cfg, progress=progress)
+            else:
+                result = cloud_sync.wipe_local_refresh(self.app.registry, cfg, progress=progress)
+            error = None
+        except Exception as exc:
+            result = None
+            error = str(exc)
+        self._events.put(("done", mode, result, error))
+
+    def _done(self, mode: str, result, error) -> None:
+        self._running = False
+        try:
+            self.run_btn.configure(state="normal")
+            self.close_btn.configure(state="normal")
+        except tk.TclError:
+            return
+        if error:
+            self.error_var.set(f"Sync failed: {error}")
+            self._set_status("Sync did not complete.")
+            self.app._log(f"Sync Data ({mode}) failed: {error}")
+            if mode == "wipe":
+                self.app._reopen_db_after_sync()
+            return
+        summary = cloud_sync.summarize_result(mode, result)
+        self._set_status(summary)
+        self.app._log("Sync Data — " + summary)
+        self.app._reopen_db_after_sync()
+
+
 # ── Main app ─────────────────────────────────────────────────────────
 
 class ScannerApp:
@@ -1068,6 +1296,7 @@ class ScannerApp:
         self.audit_mode: bool = False
         self.inventory_audit_mode: bool = False
         self._inventory_audit_popup = None
+        self._sync_data_dialog = None
         self._sort_col: str | None = None
         self._sort_desc: bool = False
         self._build_ui()
@@ -1147,9 +1376,18 @@ class ScannerApp:
                                 bg=MAC["card"], fg=MAC["text"],
                                 relief="flat", borderwidth=0,
                                 padx=8, pady=2, cursor="hand2")
-        edit_db_btn.pack(side="left", padx=(0, 18))
+        edit_db_btn.pack(side="left", padx=(0, 4))
         edit_db_btn.bind("<Enter>", lambda e: edit_db_btn.configure(bg=MAC["separator"]))
         edit_db_btn.bind("<Leave>", lambda e: edit_db_btn.configure(bg=MAC["card"]))
+
+        self.sync_btn = tk.Button(toolbar, text="Sync Data", command=self._open_sync_data_ui,
+                                  font=MAC["font"] + (11, "bold"),
+                                  bg=MAC["card"], fg=MAC["accent"],
+                                  relief="flat", borderwidth=0,
+                                  padx=10, pady=2, cursor="hand2")
+        self.sync_btn.pack(side="left", padx=(0, 14))
+        self.sync_btn.bind("<Enter>", lambda e: self.sync_btn.configure(bg=MAC["separator"]))
+        self.sync_btn.bind("<Leave>", lambda e: self.sync_btn.configure(bg=MAC["card"]))
 
         # Action buttons
         actions = [
@@ -1168,22 +1406,6 @@ class ScannerApp:
             btn.bind("<Enter>", lambda e, b=btn: b.configure(bg=MAC["separator"]))
             btn.bind("<Leave>", lambda e, b=btn: b.configure(bg=MAC["card"]))
 
-        # Audit catalog mode toggle (existing UPCs ignored; new UPCs queued)
-        self.audit_btn = tk.Button(
-            toolbar, text="Audit catalog", command=self._toggle_audit_mode,
-            font=MAC["font"] + (11,), bg=MAC["card"], fg=MAC["text"],
-            relief="flat", borderwidth=0, padx=10, pady=2, cursor="hand2")
-        self.audit_btn.pack(side="left", padx=(8, 4))
-        self.audit_btn.bind("<Enter>", self._on_audit_btn_enter)
-        self.audit_btn.bind("<Leave>", self._on_audit_btn_leave)
-        self.inventory_audit_btn = tk.Button(
-            toolbar, text="Audit inventory", command=self._toggle_inventory_audit_mode,
-            font=MAC["font"] + (11,), bg=MAC["card"], fg=MAC["text"],
-            relief="flat", borderwidth=0, padx=10, pady=2, cursor="hand2")
-        self.inventory_audit_btn.pack(side="left", padx=(0, 4))
-        self.inventory_audit_btn.bind("<Enter>", self._on_inventory_audit_btn_enter)
-        self.inventory_audit_btn.bind("<Leave>", self._on_inventory_audit_btn_leave)
-
         # Export
         export_btn = tk.Button(toolbar, text="Export",
                                command=self._show_export_menu,
@@ -1194,6 +1416,30 @@ class ScannerApp:
         export_btn.pack(side="right")
         export_btn.bind("<Enter>", lambda e: export_btn.configure(bg=MAC["separator"]))
         export_btn.bind("<Leave>", lambda e: export_btn.configure(bg=MAC["card"]))
+
+        # Audit buttons on their own row below database selection
+        self.audit_row = tk.Frame(root, bg=MAC["bg"])
+        self.audit_row.pack(fill="x", padx=24, pady=(6, 0))
+        tk.Label(self.audit_row, text="Audit modes:", font=MAC["font"] + (11,),
+                 fg=MAC["secondary"], bg=MAC["bg"]).pack(side="left")
+        self.audit_btn = tk.Button(
+            self.audit_row, text="Audit catalog", command=self._toggle_audit_mode,
+            font=MAC["font"] + (11,), bg=MAC["card"], fg=MAC["text"],
+            relief="flat", borderwidth=0, padx=10, pady=2, cursor="hand2")
+        self.audit_btn.pack(side="left", padx=(6, 4))
+        self.audit_btn.bind("<Enter>", self._on_audit_btn_enter)
+        self.audit_btn.bind("<Leave>", self._on_audit_btn_leave)
+        self.inventory_audit_btn = tk.Button(
+            self.audit_row, text="Audit inventory", command=self._toggle_inventory_audit_mode,
+            font=MAC["font"] + (11,), bg=MAC["card"], fg=MAC["text"],
+            relief="flat", borderwidth=0, padx=10, pady=2, cursor="hand2")
+        self.inventory_audit_btn.pack(side="left", padx=(0, 4))
+        self.inventory_audit_btn.bind("<Enter>", self._on_inventory_audit_btn_enter)
+        self.inventory_audit_btn.bind("<Leave>", self._on_inventory_audit_btn_leave)
+        tk.Label(self.audit_row,
+                 text="Audit catalog ignores existing UPCs · Audit inventory opens a units-on-hand popup",
+                 font=MAC["font"] + (10,), fg=MAC["tertiary"],
+                 bg=MAC["bg"]).pack(side="left", padx=(8, 0))
 
         # ── Separator ──
         ttk.Separator(root, orient="horizontal").pack(fill="x", padx=24, pady=(10, 0))
@@ -1766,6 +2012,59 @@ class ScannerApp:
         except Exception as exc:
             self._inventory_audit_popup = None
             self._log(f"{code}: could not open audit inventory popup: {exc}")
+
+    def _open_sync_data_ui(self) -> None:
+        existing = getattr(self, "_sync_data_dialog", None)
+        if existing is not None:
+            try:
+                existing.lift()
+                existing.focus_set()
+                return
+            except tk.TclError:
+                self._sync_data_dialog = None
+        self._sync_data_dialog = SyncDataDialog(self)
+
+    def _cloud_sync_before_wipe(self) -> None:
+        for slug in list(self._pending_jobs):
+            self._cancel_pending_database(slug)
+        self._pending_jobs.clear()
+        try:
+            self.db.close()
+        except Exception:
+            pass
+
+    def _reopen_db_after_sync(self, preferred: str | None = None) -> None:
+        """Close/reopen the active SQLite database after a cloud sync."""
+        try:
+            self.db.close()
+        except Exception:
+            pass
+        desired = preferred or self.label
+        labels = list(self.registry.list_labels())
+        label = None
+        if desired in labels:
+            label = desired
+        else:
+            for lbl in labels:
+                if slugify(lbl) == slugify(desired):
+                    label = lbl
+                    break
+        if label is None:
+            label = "Default" if "Default" in labels else (labels[0] if labels else "Default")
+        self.label = label
+        self.db = self.registry.open(label)
+        self.db_path = self.db.path
+        self.db_var.set(self.label)
+        self.header_db_var.set(self.label)
+        self._refresh_db_choices()
+        self._update_window_title()
+        self.search_var.set("")
+        self.refresh_list()
+        self._update_queue_status()
+        try:
+            self.scan_entry.focus_set()
+        except Exception:
+            pass
 
     def _switch_db(self, label: str) -> None:
         """Open the labeled database.

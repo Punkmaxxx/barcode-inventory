@@ -18,7 +18,39 @@
 ## Current state (handoff snapshot)
 
 - Working tree clean on `main`; README/HANDOFF updated.
-- `python3 -m unittest test_inventory`: **76/76 tests pass**.
+- **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
+  app, and shared D1 database — is meant for multiple employees at once.
+  Every change must be safe for concurrent writes and timely refresh.
+- `python3 -m unittest test_inventory`: **79/79 tests pass**.
+- **Sync Data + toolbar layout + multi-user hardening** (2026-12-17) —
+  desktop toolbar now keeps database selector / `+ New database` /
+  `Edit databases…` / **Sync Data** on the top row; `Audit catalog` and
+  `Audit inventory` moved to a dedicated `self.audit_row` below the database
+  selector (tested y: top 53, audit row 80; Sync Data right edge 619 < 1060).
+  New `SyncDataDialog` (modal Toplevel; `queue.Queue` progress/done events
+  polled by Tk `after(40ms)` — never call Tk from the worker thread) offers
+  four modes: `merge` (default), `push`, `pull`, `wipe`; URL/token fields save
+  to git-ignored `cloud-sync.json` (mode 0600; `cloud-sync.example.json`
+  tracked; env overrides `BARCODE_SYNC_URL`/`BARCODE_SYNC_TOKEN`/
+  `BARCODE_SYNC_CONFIG`). `cloud_sync.py` implements additive push
+  (`POST /api/sync/inventory/add`, batches of 80; never overwrites existing
+  cloud rows), pull (`GET /api/sync/inventory/export`; imports cloud-only rows
+  via `InventoryDB.import_product(overwrite=False)`), `merge_catalogs` (push
+  then pull), and `wipe_local_refresh` (backs up DB/order/categories into
+  `databases/backups/sync-refresh-*`, replaces local DBs with cloud copy,
+  removes extra local DBs, loads cloud categories). `InventoryDB` gained
+  `import_product(rec, overwrite)` preserving all lookup metadata/timestamps;
+  `InventoryDB.__init__` ensures parent dirs exist for fresh devices.
+  Worker side (spoilage repo): export route returns active DBs/categories/
+  products; additive route inserts only missing DBs/categories/(db_slug,upc)
+  rows using `INSERT OR IGNORE`/`ON CONFLICT DO NOTHING`; scan endpoint
+  rewritten to one atomic `INSERT ... ON CONFLICT DO UPDATE` (normal scans add
+  quantity atomically; audit scans use conditional upsert with
+  `WHERE deleted=1` and return ignored if an active row appeared concurrently).
+  Production `SYNC_TOKEN` rotated and saved only in local
+  `barcode-inventory/cloud-sync.json`; **never print/commit it**. Verified
+  local API/race tests, desktop Xvfb `SYNC_DATA_GUI_OK`, live production
+  additive push + fresh-device pull (temp DBs cleaned), 79/79 unit tests.
 - **Category inference on import** (2026-12-15) — `infer_category(raw_category,
   title, brand, description)` in inventory_db.py: exact preset match on the
   raw provider category (incl. per ">" segment) → rulebook scored across
@@ -400,6 +432,9 @@ python3 -m unittest test_inventory -v                # tests
 
 ## Next steps / ideas
 
+- Multi-user follow-ups: desktop background auto-pull/outbox adapter (web
+  already auto-refreshes every 30s), per-field conflict/version notices for
+  simultaneous same-field edits, employee/device labels in the activity log.
 - Wait for the owner's planned additions; likely candidates:
   - richer lookup fallbacks / offline cache,
   - sync or import/export with the Android scanner,
