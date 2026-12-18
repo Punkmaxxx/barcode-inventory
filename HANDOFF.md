@@ -21,7 +21,7 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
-- `python3 -m unittest test_inventory`: **80/80 tests pass**.
+- `python3 -m unittest test_inventory`: **90/90 tests pass**.
 - **Sync Data + toolbar layout + multi-user hardening** (2026-12-17) —
   desktop toolbar now keeps database selector / `+ New database` /
   `Edit databases…` / **Sync Data** on the top row; `Audit catalog` and
@@ -82,6 +82,56 @@
   local untouched DB. Unit tests 80/80 (added mirror replace/rev attribution
   test). Production `cloud-sync.json` has `operator: Main Desktop`; never
   print/commit the file.
+- **Background auto-pull + outbox adapter** (2026-12-18) — new `cloud_agent.py`
+  (`CloudAgent`, `SyncedInventoryDB`, `editable_payload`, `rows_match`) runs
+  one daemon thread in default local mode when `cloud-sync.json` is
+  configured and the registry is the default `databases/` dir (constructor
+  `sync_background=True` forces it for tests/temp registries; `--db` stays
+  offline). Every ~30 s (`BARCODE_SYNC_INTERVAL` / `sync_interval` override;
+  0.6 s wake debounce after local mutations): (1) **pull**
+  `GET /api/sync/changes?since=rev` applied additive-locally — missing cloud
+  databases (creates local DB file), categories (`CategoryRegistry.add`) and
+  products (`import_product`) are added; cloud-tracked rows (local `rev` > 0)
+  adopt newer cloud rows (`import_product(overwrite=True)`) when no outbox
+  op is pending for that UPC; identical rows with `rev` == 0 are linked to
+  the cloud rev (`update_cloud_meta`); divergent local-owned rows (`rev` == 0)
+  are never overwritten and cloud tombstones only delete cloud-tracked rows.
+  (2) **push** `POST /api/sync/inventory/add` uploads local databases,
+  categories and missing product rows (batches of 80); pending scan deltas
+  are subtracted from the pushed snapshot quantity so queued scan ops apply
+  exactly once and queue the cloud lookup; audit-mode scans are excluded from
+  push so the conditional audit scan creates the row (+queues lookup). A
+  follow-up pull confirms inserted rows (`updated_at` + qty match) → sets
+  local cloud rev and drops redundant queued PATCH ops (scan ops kept).
+  (3) **outbox**: `SyncedInventoryDB` wraps the GUI's current local DB in
+  `_open_label_db` (overrides `record_scan` when delta > 0, `update_fields`,
+  `set_quantity`, `delete`) and appends idempotent ops to
+  `databases/cloud-outbox.json` (state/cursor + cloud key index in
+  `databases/cloud-sync-state.json`; both git-ignored under `databases/`).
+  Replay uses existing endpoints: `POST /api/inventory/scan` (atomic delta,
+  no `base_rev`), `PATCH/DELETE /api/inventory/products/:upc?db=`, `op_id`
+  dedupe server-side. Repeated scans of the same UPC coalesce; delete
+  supersedes pending scan/edit ops for that UPC; 5xx/network keeps ops with
+  backoff across restarts; 401/403 keeps ops + auth-error status; 400/404
+  drops with Activity Log warning (cloud-deleted DBs/slugs skipped, never
+  revived). `X-Actor` operator from `cloud-sync.json` attributes desktop
+  changes. `InventoryDB.update_cloud_meta()` records rev/attribution only.
+  GUI: header `cloud_var`/`cloud_badge` (`Cloud sync: …`), agent events via
+  `queue.Queue` polled by `_poll_cloud_events` (never Tk from worker),
+  `refresh` events re-render table/db/category pickers; agent pauses from
+  the Sync Data dialog worker thread (`_cloud_pause_for_manual(wait=True)`)
+  and on Live Mode, resumes after manual/Live, and is stopped in
+  `prepare_close` before exit merge. `wipe_local_refresh` calls
+  `reset_sync_state_after_wipe()` (cursor/keys reset, outbox cleared).
+  Tests: `TestCloudAgent` adds 10 offline tests using an in-memory
+  `FakeCloud` (`test_inventory.py`) covering pull/add/refresh/tombstones,
+  outbox scan/edit/qty/delete replay, scan-delta push accounting, offline
+  persistence + lost-response `op_id` dedupe, two-agent concurrent scan →
+  qty 2, audit race (one added / one ignored), delete superseding pending
+  ops, pause + 401 keep, wipe state reset → **90/90**; xvfb GUI run against a
+  loopback fake Worker verified pull into table, scan/edit/push outbox,
+  lookup queueing, operator header and status badge (`CLOUD_AGENT_GUI_OK`).
+  No Worker/D1 changes or deploy were needed (existing endpoints only).
 - **Category inference on import** (2026-12-15) — `infer_category(raw_category,
   title, brand, description)` in inventory_db.py: exact preset match on the
   raw provider category (incl. per ">" segment) → rulebook scored across
@@ -301,10 +351,12 @@ scanner (HID keyboard) ──▶ scanner_app.py (Tk GUI)  ─┐
 
 | File | Purpose |
 |---|---|
-| `inventory_db.py` | Core layer: `InventoryDB` (SQLite CRUD, scan recording, stats), `DatabaseRegistry` (labeled databases), `lookup_and_report` (UPCitemdb + Open Food Facts merge), GTIN validation (`is_valid_gtin`), `slugify`/`display_label` |
-| `scanner_app.py` | Tkinter GUI: macOS-inspired styling (`setup_mac_style`), scanner-burst detection (`is_rapid_sequence`), product table with alternating rows, `DetailPopover` (macOS-style details popup with nutrition JSON and optional Pillow thumbnail), database dropdown, export dropdown menu |
+| `inventory_db.py` | Core layer: `InventoryDB` (SQLite CRUD, scan recording, stats, `import_product`, `replace_products`, `update_cloud_meta`), `DatabaseRegistry` (labeled databases), `CategoryRegistry`, `lookup_chain` (7 providers), `infer_category`, `normalize_brand`, `to_english_measures`, GTIN validation (`is_valid_gtin`), `slugify`/`display_label` |
+| `scanner_app.py` | Tkinter GUI: macOS-inspired styling (`setup_mac_style`), scanner-burst detection (`is_rapid_sequence`), product table with alternating rows, `DetailPopover` (macOS-style details popup with nutrition JSON and optional Pillow thumbnail), database dropdown, export dropdown menu, Sync Data dialog, Live Mode, background cloud-sync status/events |
+| `cloud_sync.py` | Desktop ↔ shared D1 catalog sync: additive push/pull/merge, backed-up wipe refresh, sync state + outbox persistence helpers (`reset_sync_state_after_wipe`) |
+| `cloud_agent.py` | Background local-mode auto-pull + outbox adapter (`CloudAgent`, `SyncedInventoryDB`) |
 | `barcode_scanner.py` | CLI: interactive prompt, one-shot/batch codes, `--stats`, `--search`, `--export`, `--databases`, `--label`, `--db` |
-| `test_inventory.py` | Offline unit tests: GTIN validation, burst detection, DB behaviour, labeled databases |
+| `test_inventory.py` | Offline unit tests: GTIN validation, burst detection, DB behaviour, labeled databases, cloud import/config, background sync adapter (`FakeCloud`) |
 
 ## Runbook
 
@@ -435,6 +487,22 @@ python3 -m unittest test_inventory -v                # tests
   reset to scan order whenever a scan/edit refreshes it.
 - Switching databases in the GUI while a lookup is in flight must drop the
   result rather than write it into the wrong DB.
+- Background cloud sync (`cloud_agent.py`): the GUI's current local DB must be
+  opened through `ScannerApp._open_label_db()` so it gets the
+  `SyncedInventoryDB` wrapper (only then do scans/edits/qty/deletes queue
+  outbox ops); local mutations and outbox appends happen under `agent.lock`
+  together so pull snapshots stay consistent. Keep additive semantics: cloud
+  push uses `INSERT OR IGNORE`/additive add only and never overwrites cloud
+  rows; pending scan deltas are subtracted from the pushed snapshot quantity
+  so queued scans apply exactly once; pull refreshes only cloud-tracked rows
+  (`rev` > 0) and never overwrites divergent local-owned rows; tombstones
+  delete only cloud-tracked rows; under no pending local op should a pull
+  clobber the row. `SyncedInventoryDB.clear_all()` stays local (database
+  management is not queued). Default `databases/` registry only (`--db` and
+  temp registries stay offline unless `sync_background=True`). Runtime files
+  `databases/cloud-sync-state.json` + `databases/cloud-outbox.json` are
+  git-ignored with `databases/`; `wipe_local_refresh` resets both. The agent
+  is paused for manual Sync Data / Live Mode and stopped before exit merge.
 
 ## Gotchas (important)
 
@@ -460,19 +528,37 @@ python3 -m unittest test_inventory -v                # tests
    "Menlo"` (and aborts the dialog build). Use `font_family("mono")` (or
    `font_family("font")`) from `scanner_app.py`, which resolves the first
    installed family once. All long-text areas in `DetailPopover` use it.
+9. **Background sync gotchas**: never call Tk from the agent thread — it
+   emits events into `queue.Queue` polled by `_poll_cloud_events`. Tests must
+   not touch the real cloud: pass `sync_background=True` + a temp
+   `cloud-sync.json` (`BARCODE_SYNC_CONFIG`) or inject a fake request callable
+   into `CloudAgent`; the committed tests use an in-memory `FakeCloud` with
+   no sockets. `cloud-sync.json` holds the production token — never print or
+   commit it; `cloud-sync-state.json`/`cloud-outbox.json` live under the
+   git-ignored `databases/` dir. A 401 means check the token in Sync Data
+   (ops stay queued); a 404 scan warning means the cloud database was
+   deleted/missing — do not auto-revive deleted cloud databases.
 
 ## Next steps / ideas
 
-- Multi-user follow-ups: desktop background auto-pull/outbox adapter (web
-  already auto-refreshes every 30s), per-field conflict/version notices for
-  simultaneous same-field edits, employee/device labels in the activity log.
+- Multi-user follow-ups: per-field conflict/version notices for simultaneous
+  same-field edits (desktop background outbox is intentionally
+  last-write-wins/idempotent and cloud scan upserts are atomic, so no count
+  is lost; Live Mode keeps the base_rev Keep/Force prompt), employee/device
+  labels in the activity log beyond the desktop `X-Actor` operator label.
+- Background adapter notes: auto-pull refreshes cloud-tracked rows only;
+  divergent local-owned rows (`rev` == 0) are preserved (Sync Data wipe or
+  manual edit can reconcile); database management (rename/copy/clear/delete)
+  stays local and is not queued to cloud; first background tick on a fresh
+  install uploads local-only databases/categories/products additively.
 - Wait for the owner's planned additions; likely candidates:
   - richer lookup fallbacks / offline cache,
   - sync or import/export with the Android scanner,
   - price history or reorder thresholds,
   - better nutrition display.
-- Add tests for `lookup_and_report` merging with mocked HTTP responses (the
-  current tests are fully offline and cover DB/validation only).
+- Add tests for `lookup_chain` merging with mocked HTTP responses (the
+  current tests are fully offline and cover DB/validation/cloud-adapter with
+  an in-memory fake).
 - Consider a small `requirements-dev.txt` (pytest) if the owner wants it.
 
 ## Environment notes

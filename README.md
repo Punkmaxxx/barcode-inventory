@@ -59,6 +59,19 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
   optimistic conflict alerts appear when an item was edited/added on another
   device (Keep existing data vs Force this add/edit). Turning Live Mode OFF
   returns to the untouched local databases.
+- **Background cloud sync (auto-pull + outbox)** — in the default local mode,
+  when cloud sync is configured (`cloud-sync.json`), the app keeps the local
+  catalog in step with the shared cloud automatically: every 30 seconds it
+  pulls the incremental cloud change feed (missing cloud items, databases and
+  categories are added locally; cloud-tracked rows refresh when newer unless a
+  local edit for that UPC is still queued), pushes additive local-only
+  additions (databases, categories and products the cloud lacks — existing
+  cloud rows and quantities are never overwritten), and replays local
+  mutations (scans, field edits, absolute quantity sets, deletes) through a
+  persistent outbox with idempotent `op_id`s and offline retry. The header
+  shows `Cloud sync: …` status. Live Mode, Sync Data dialogs and `--db`
+  single-file mode stay out of the adapter's way (it pauses for manual
+  sync/Live Mode and stops on exit).
 - **Resilient lookups** — unknown/new UPCs are written into the database
   immediately as `lookup_status = not_found` with their quantity, then
   enriched when the online lookup finishes; nothing can be lost while
@@ -359,11 +372,14 @@ cloud catalog served by `https://spoiled-rotten.date`:
   database are intended for multiple employees at once. Web apps refresh
   cloud state every 30 seconds; cloud scan writes use an atomic SQLite
   `INSERT ... ON CONFLICT DO UPDATE` so concurrent scans of the same new UPC
-  cannot collide or lose counts. Desktop Sync Data is manual/additive; a
-  background desktop auto-sync/outbox adapter is still a future enhancement.
-- **Testing:** desktop cloud-sync client lives in `cloud_sync.py`; local
-  `cloud_sync` tests use temporary registries, and the Sync Data dialog runs
-  network I/O on a worker thread with a queue polled by Tk's `after`.
+  cannot collide or lose counts. Desktop Sync Data is manual and additive; in
+  local mode the background auto-pull/outbox adapter (below) additionally
+  keeps the desktop copy fresh and pushes local mutations idempotently.
+- **Testing:** desktop cloud-sync client lives in `cloud_sync.py` and the
+  background adapter in `cloud_agent.py`; local `cloud_sync`/`cloud_agent`
+  tests use temporary registries and an in-memory fake cloud, and the Sync
+  Data dialog runs network I/O on a worker thread with a queue polled by
+  Tk's `after`.
 
 ## Live Mode (desktop as a cloud client)
 
@@ -399,6 +415,48 @@ Press **Live Mode** on the top toolbar to switch into cloud-client mode:
   Mode is on; exit Live Mode to return to local SQLite. The button turns green
   (`Live Mode: ON`) and the window title appends `LIVE MODE`.
 
+## Background cloud sync (auto-pull + outbox)
+
+In the default local mode the app runs one background daemon thread
+(`cloud_agent.py`) whenever `cloud-sync.json` is configured and the registry
+is the default `databases/` folder. It keeps the local-first catalog
+participating in the shared multi-user cloud without manual clicks:
+
+- **Auto-pull (every ~30 s):** calls `GET /api/sync/changes?since=<rev>` with
+  a cursor persisted in `databases/cloud-sync-state.json`. Missing cloud
+  databases (creating the local SQLite file), categories and products are
+  added locally; cloud-tracked rows (local `rev` > 0) adopt newer cloud rows
+  when no local mutation for that UPC is pending in the outbox; identical
+  pre-existing rows are linked to the cloud revision; divergent local-only
+  rows (`rev` = 0) are never overwritten, and cloud tombstones only remove
+  cloud-tracked rows.
+- **Additive push:** uploads local databases, categories and product rows
+  that the cloud does not have yet (`POST /api/sync/inventory/add`, batches
+  of 80). Existing cloud rows, quantities and tombstones are never
+  overwritten. Pending scan deltas are subtracted from the pushed snapshot
+  quantity so the queued scan operations still apply exactly once (and queue
+  the cloud lookup).
+- **Outbox:** every local mutation made in the GUI's current database —
+  scans, product field edits, absolute quantity sets, and deletes — appends
+  an op with a unique `op_id` to `databases/cloud-outbox.json` and is
+  replayed in order through the cloud's existing mutation endpoints
+  (`POST /api/inventory/scan` atomic increment without a base revision,
+  `PATCH/DELETE /api/inventory/products/:upc?db=`, `op_id` dedupe server
+  side). Repeated scans of the same UPC coalesce into one delta; deleting an
+  item supersedes its queued scan/edit ops. Offline or 5xx failures keep the
+  queue and retry with backoff across app restarts; a 401/403 keeps the queue
+  and shows an auth warning (fix the token in Sync Data); explicit 4xx
+  rejections or rows deleted on the cloud are dropped with an Activity Log
+  warning. Desktop changes carry `X-Actor` (`operator` in `cloud-sync.json`).
+- **Status and coordination:** the header shows a compact `Cloud sync: …`
+  badge (synced time, queued count, offline/auth error). The adapter pauses
+  while manual **Sync Data** runs (from its worker thread) and while **Live
+  Mode** is on, and stops before the exit merge/close. `wipe_local_refresh`
+  resets the cursor and clears the outbox because local then equals cloud.
+  `BARCODE_SYNC_INTERVAL` (or `ScannerApp(..., sync_interval=)`) overrides
+  the 30 s pull interval; tests can pass `sync_background=True` with a temp
+  registry (`--db` mode stays offline).
+
 ## Database schema (`products` table, SQLite)
 
 `upc` (PK) · `title` · `brand` · `manufacturer` · `description` ·
@@ -412,21 +470,26 @@ Each database also has an internal `pending_lookups` table (`id`, `upc`,
 `queued_at`) holding pending lookup markers so unfinished queues resume
 after switching databases or restarting the app.
 
+`databases/cloud-sync-state.json` (change-feed cursor + cloud key/index) and
+`databases/cloud-outbox.json` (pending cloud mutations) are runtime files next
+to the SQLite databases and are git-ignored with the rest of `databases/`.
+
 ## Project structure
 
 | File | Purpose |
 |---|---|
-| `scanner_app.py` | Tkinter GUI: scanner-burst detection, product table, `DetailPopover` (macOS-style details popup), database switching, Audit modes, Sync Data dialog, export |
-| `cloud_sync.py` | Desktop ↔ shared D1 catalog sync (additive push/pull, merge, backed-up wipe refresh) |
+| `scanner_app.py` | Tkinter GUI: scanner-burst detection, product table, `DetailPopover` (macOS-style details popup), database switching, Audit modes, Sync Data dialog, Live Mode, background cloud-sync status, export |
+| `cloud_sync.py` | Desktop ↔ shared D1 catalog sync (additive push/pull, merge, backed-up wipe refresh, sync state + outbox persistence) |
+| `cloud_agent.py` | Background local-mode auto-pull + outbox adapter (`CloudAgent`, `SyncedInventoryDB`) |
 | `barcode_scanner.py` | Terminal CLI: interactive scanning, one-shot mode, export/stats |
 | `inventory_db.py` | SQLite layer + UPCitemdb/Open Food Facts lookup + GTIN validation |
-| `test_inventory.py` | Offline unit tests (validation, burst detection, DB behaviour) |
+| `test_inventory.py` | Offline unit tests (validation, burst detection, DB behaviour, cloud sync adapter) |
 | `databases/` | Labeled SQLite databases (created at runtime, git-ignored) |
 
 ## Tests
 
 ```bash
-python3 -m unittest test_inventory -v   # 80 offline tests (also runs under pytest if installed)
+python3 -m unittest test_inventory -v   # 90 offline tests (also runs under pytest if installed)
 ```
 
 ## Troubleshooting

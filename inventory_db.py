@@ -1440,6 +1440,30 @@ class InventoryDB:
             return "updated"
         return "added"
 
+    def update_cloud_meta(self, code: str, rev: int,
+                          created_by: str | None = None,
+                          updated_by: str | None = None) -> bool:
+        """Record the cloud revision (and attribution) on a local row.
+
+        Content fields and quantities are untouched; this only marks the row
+        as cloud-tracked so background auto-pull can refresh it later when
+        the cloud copy changes. Returns True when the row exists.
+        """
+        sets = ["rev = ?"]
+        params: list = [int(rev or 0)]
+        if created_by is not None:
+            sets.append("created_by = ?")
+            params.append(str(created_by))
+        if updated_by is not None:
+            sets.append("updated_by = ?")
+            params.append(str(updated_by))
+        with self._lock:
+            cur = self.conn.execute(
+                f"UPDATE products SET {', '.join(sets)} WHERE upc = ?",
+                [*params, code])
+            self.conn.commit()
+            return cur.rowcount > 0
+
     def replace_products(self, rows: list[dict]) -> int:
         """Replace all products with imported cloud rows (mirror refresh)."""
         with self._lock:

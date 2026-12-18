@@ -21,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from inventory_db import (
@@ -31,6 +31,8 @@ from inventory_db import (
 
 DEFAULT_CLOUD_URL = "https://spoiled-rotten.date"
 CONFIG_NAME = "cloud-sync.json"
+SYNC_STATE_NAME = "cloud-sync-state.json"
+OUTBOX_NAME = "cloud-outbox.json"
 USER_AGENT = "barcode-inventory-cloud-sync/1.0"
 
 
@@ -381,9 +383,112 @@ def wipe_local_refresh(registry: DatabaseRegistry, cfg: CloudConfig,
               for d in databases]
     if labels:
         registry.set_order(labels)
+    reset_sync_state_after_wipe(registry, export)
     return {"mode": "wipe", "backup_dir": str(backup),
             "databases_replaced": replaced, "products_imported": imported,
             "local_dbs_removed": removed, "categories_loaded": len(cat_names)}
+
+
+# ---------------------------------------------------------------------------
+# Background sync state + persistent outbox (used by cloud_agent.py)
+# ---------------------------------------------------------------------------
+
+def _atomic_json_write(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False),
+                   encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def sync_state_path(registry: DatabaseRegistry) -> Path:
+    return Path(registry.base_dir) / SYNC_STATE_NAME
+
+
+def outbox_path(registry: DatabaseRegistry) -> Path:
+    return Path(registry.base_dir) / OUTBOX_NAME
+
+
+def default_sync_state() -> dict:
+    return {"rev": 0, "cloud_keys": [], "cloud_dbs": [],
+            "cloud_deleted_dbs": [], "cloud_categories": [],
+            "updated_at": ""}
+
+
+def load_sync_state(registry: DatabaseRegistry) -> dict:
+    """Read the persisted change-feed cursor + cloud key index (tolerant)."""
+    state = default_sync_state()
+    try:
+        raw = json.loads(sync_state_path(registry).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return state
+    if not isinstance(raw, dict):
+        return state
+    try:
+        state["rev"] = max(0, int(raw.get("rev") or 0))
+    except (TypeError, ValueError):
+        state["rev"] = 0
+    for key in ("cloud_keys", "cloud_dbs", "cloud_deleted_dbs",
+                "cloud_categories"):
+        val = raw.get(key)
+        if isinstance(val, list):
+            state[key] = [str(item) for item in val if str(item).strip()]
+    if raw.get("updated_at"):
+        state["updated_at"] = str(raw.get("updated_at"))
+    return state
+
+
+def save_sync_state(registry: DatabaseRegistry, state: dict) -> None:
+    _atomic_json_write(sync_state_path(registry), state)
+
+
+def load_outbox(registry: DatabaseRegistry) -> list[dict]:
+    """Read the persistent queue of pending local mutations (tolerant)."""
+    try:
+        raw = json.loads(outbox_path(registry).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    ops: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        if not (item.get("method") and item.get("path") and item.get("op_id")):
+            continue
+        ops.append(item)
+    return ops
+
+
+def save_outbox(registry: DatabaseRegistry, ops: list[dict]) -> None:
+    _atomic_json_write(outbox_path(registry), list(ops))
+
+
+def reset_sync_state_after_wipe(registry: DatabaseRegistry, export: dict) -> None:
+    """After a wipe-refresh local == cloud: reset cursor, outbox and key index."""
+    old = load_sync_state(registry)
+    active_slugs = {str(d.get("slug")) for d in (export.get("databases") or [])
+                    if d.get("slug")}
+    deleted_dbs = sorted(set(old.get("cloud_deleted_dbs") or []) - active_slugs)
+    keys = sorted({
+        f"{p.get('db_slug')}:{p.get('upc')}"
+        for p in (export.get("products") or [])
+        if p.get("db_slug") and p.get("upc") and not int(p.get("deleted") or 0)
+    })
+    cats = sorted({
+        str(name).strip()
+        for name in (export.get("categories") or []) if str(name).strip()
+    })
+    state = {
+        "rev": int(export.get("rev") or 0),
+        "cloud_keys": keys,
+        "cloud_dbs": sorted(active_slugs),
+        "cloud_deleted_dbs": deleted_dbs,
+        "cloud_categories": cats,
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    save_sync_state(registry, state)
+    save_outbox(registry, [])
 
 
 def summarize_result(mode: str, result: dict) -> str:

@@ -1234,6 +1234,10 @@ class SyncDataDialog(tk.Toplevel):
     def _worker(self, mode: str, cfg) -> None:
         progress = lambda msg: self._events.put(("status", msg))
         try:
+            try:
+                self.app._cloud_pause_for_manual()
+            except Exception:
+                pass
             if mode == "push":
                 result = cloud_sync.push_local_additions(self.app.registry, cfg, progress=progress)
             elif mode == "pull":
@@ -1247,25 +1251,38 @@ class SyncDataDialog(tk.Toplevel):
             result = None
             error = str(exc)
         self._events.put(("done", mode, result, error))
+        if self._closed:
+            # The dialog was closed while the worker ran; make sure the
+            # background adapter resumes even if _done is never delivered.
+            try:
+                self.app._cloud_resume_after_manual()
+            except Exception:
+                pass
 
     def _done(self, mode: str, result, error) -> None:
         self._running = False
         try:
-            self.run_btn.configure(state="normal")
-            self.close_btn.configure(state="normal")
-        except tk.TclError:
-            return
-        if error:
-            self.error_var.set(f"Sync failed: {error}")
-            self._set_status("Sync did not complete.")
-            self.app._log(f"Sync Data ({mode}) failed: {error}")
-            if mode == "wipe":
-                self.app._reopen_db_after_sync()
-            return
-        summary = cloud_sync.summarize_result(mode, result)
-        self._set_status(summary)
-        self.app._log("Sync Data — " + summary)
-        self.app._reopen_db_after_sync()
+            try:
+                self.run_btn.configure(state="normal")
+                self.close_btn.configure(state="normal")
+            except tk.TclError:
+                return
+            if error:
+                self.error_var.set(f"Sync failed: {error}")
+                self._set_status("Sync did not complete.")
+                self.app._log(f"Sync Data ({mode}) failed: {error}")
+                if mode == "wipe":
+                    self.app._reopen_db_after_sync()
+                return
+            summary = cloud_sync.summarize_result(mode, result)
+            self._set_status(summary)
+            self.app._log("Sync Data — " + summary)
+            self.app._reopen_db_after_sync()
+        finally:
+            try:
+                self.app._cloud_resume_after_manual()
+            except Exception:
+                pass
 
 
 # ── Live Mode conflict dialog + mirror DB wrapper ─────────────────────
@@ -1378,17 +1395,25 @@ class LiveInventoryDB(InventoryDB):
 
 class ScannerApp:
     def __init__(self, root: tk.Tk, db_path=None, registry=None,
-                 label=None):
+                 label=None, sync_background=None, sync_interval=None):
         self.root = root
         self.registry = registry or DatabaseRegistry()
+        self._local_registry = self.registry
         self.category_reg = CategoryRegistry(base_dir=self.registry.base_dir)
+        self.live_mode: bool = False
+        self.cloud_agent = None
+        self._cloud_events: queue.Queue = queue.Queue()
+        self._cloud_interval = sync_interval
         if db_path is not None:
-            self.db = self.registry.open_path(db_path)
             self.label = DatabaseRegistry.label_for_path(db_path)
         else:
             self.label = display_label(slugify(label)) if label else \
                 display_label(DEFAULT_DATABASE_LABEL)
-            self.db = self.registry.open(self.label)
+        self._init_cloud_agent(db_path, sync_background)
+        if db_path is not None:
+            self.db = self.registry.open_path(db_path)
+        else:
+            self.db = self._open_label_db(self.label)
         self.db_path = self.db.path
         self._results: queue.Queue = queue.Queue()
         # Per-database FIFO lookup queue: each job carries its database slug
@@ -1404,8 +1429,6 @@ class ScannerApp:
         self.inventory_audit_mode: bool = False
         self._inventory_audit_popup = None
         self._sync_data_dialog = None
-        self.live_mode: bool = False
-        self._local_registry = self.registry
         self._live_registry = None
         self._live_cfg = None
         self._live_q: queue.Queue = queue.Queue()
@@ -1418,6 +1441,7 @@ class ScannerApp:
         self._live_refresh_id = None
         self._sort_col: str | None = None
         self._sort_desc: bool = False
+        self.cloud_var = tk.StringVar(value="")
         self._build_ui()
         self._style_audit_button()
         self._style_live_button()
@@ -1428,6 +1452,9 @@ class ScannerApp:
                          name="lookup-queue").start()
         threading.Thread(target=self._live_worker, daemon=True,
                          name="live-mode-worker").start()
+        if self.cloud_agent is not None:
+            self.cloud_agent.start()
+            self.root.after(250, self._poll_cloud_events)
         self._refresh_db_choices()
         self.refresh_list()
         self._log(f"Ready. Database '{self.label}': {self.db_path}")
@@ -1469,6 +1496,12 @@ class ScannerApp:
                                     font=MAC["font"] + (11,), fg=MAC["orange"],
                                     bg=MAC["bg"])
         self.queue_badge.pack(side="right", padx=(0, 12))
+
+        # Background cloud sync status (shown when the adapter is active)
+        self.cloud_badge = tk.Label(header, textvariable=self.cloud_var,
+                                    font=MAC["font"] + (10,),
+                                    fg=MAC["tertiary"], bg=MAC["bg"])
+        self.cloud_badge.pack(side="right", padx=(0, 12))
 
         # ── Toolbar ──
         toolbar = tk.Frame(root, bg=MAC["bg"])
@@ -2219,12 +2252,108 @@ class ScannerApp:
             pass
 
     # ------------------------------------------------------------------
+    # Background cloud sync (local mode auto-pull + outbox adapter)
+    # ------------------------------------------------------------------
+    def _init_cloud_agent(self, db_path, sync_background) -> None:
+        """Create the background agent when cloud sync is configured.
+
+        Auto-enabled only for the default ``databases/`` registry (so tests,
+        temp registries and ``--db`` single-file mode stay offline unless the
+        caller opts in with ``sync_background=True``).
+        """
+        if db_path is not None and sync_background is None:
+            return
+        try:
+            cfg = cloud_sync.load_cloud_config()
+        except Exception:
+            return
+        enabled = sync_background
+        if enabled is None:
+            default_base = (Path(__file__).resolve().parent / "databases").resolve()
+            try:
+                is_default = Path(self.registry.base_dir).resolve() == default_base
+            except Exception:
+                is_default = False
+            enabled = bool(cfg.configured and is_default)
+        if not enabled or not cfg.configured:
+            return
+        try:
+            from cloud_agent import CloudAgent
+            self.cloud_agent = CloudAgent(
+                self.registry, cfg,
+                pull_interval=self._cloud_interval,
+                emit=self._cloud_events.put,
+            )
+        except Exception:
+            self.cloud_agent = None
+
+    def _poll_cloud_events(self) -> None:
+        try:
+            while True:
+                ev = self._cloud_events.get_nowait()
+                self._handle_cloud_event(ev)
+        except queue.Empty:
+            pass
+        try:
+            self.root.after(200, self._poll_cloud_events)
+        except tk.TclError:
+            pass
+
+    def _handle_cloud_event(self, ev) -> None:
+        if not isinstance(ev, dict):
+            return
+        kind = ev.get("type")
+        if kind == "log":
+            self._log(str(ev.get("text") or ""))
+            return
+        if kind == "status":
+            if hasattr(self, "cloud_var"):
+                self.cloud_var.set(str(ev.get("text") or ""))
+            return
+        if kind == "refresh":
+            try:
+                self._refresh_db_choices()
+                self._refresh_table_category_choices()
+                current = self._current_slug()
+                slugs = ev.get("slugs") or []
+                if ev.get("all") or not slugs or current in slugs:
+                    self.refresh_list(prefer_code=self._selected_code())
+                else:
+                    self.update_stats()
+            except tk.TclError:
+                pass
+
+    def _cloud_pause_for_manual(self) -> None:
+        """Called from a worker thread before manual Sync Data runs."""
+        if self.cloud_agent is not None:
+            self.cloud_agent.pause(wait=True)
+
+    def _cloud_resume_after_manual(self) -> None:
+        if self.cloud_agent is not None:
+            self.cloud_agent.resume(reload=True)
+
+    def _stop_cloud_agent(self) -> None:
+        agent = getattr(self, "cloud_agent", None)
+        if agent is not None:
+            try:
+                agent.stop(timeout=1.5)
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
     # Live Mode (desktop as a cloud-database client)
     # ------------------------------------------------------------------
     def _open_label_db(self, label: str):
         if self.live_mode:
             path = self.registry.path_for(label)
             return LiveInventoryDB(str(path), self)
+        agent = getattr(self, "cloud_agent", None)
+        if agent is not None:
+            from cloud_agent import SyncedInventoryDB
+            slug = slugify(label)
+            path = cloud_sync.local_db_path(self.registry, slug)
+            return SyncedInventoryDB(str(path), agent, slug, label,
+                                     audit_getter=lambda: self.audit_mode)
         return self.registry.open(label)
 
     def _live_op_id(self, prefix: str = "desk") -> str:
@@ -2590,6 +2719,8 @@ class ScannerApp:
             self._live_registry = live_reg
             self._live_cfg = cfg
             self.live_mode = True
+            if self.cloud_agent is not None:
+                self.cloud_agent.pause()
             try:
                 self.db.close()
             except Exception:
@@ -2660,6 +2791,8 @@ class ScannerApp:
                 except Exception:
                     pass
             self._style_live_button()
+            if self.cloud_agent is not None:
+                self.cloud_agent.resume()
             self._log("Live Mode OFF — returned to the local SQLite databases "
                       "(manually sync with Sync Data or merge safely on app exit).")
             try:
@@ -2668,7 +2801,8 @@ class ScannerApp:
                 pass
 
     def prepare_close(self) -> None:
-        """Close hooks: default mode merges safely (additive) with cloud on exit."""
+        """Close hooks: stop background sync, then merge additively on exit."""
+        self._stop_cloud_agent()
         try:
             self.db.close()
         except Exception:
@@ -2892,7 +3026,7 @@ class ScannerApp:
         ok, message = self.registry.rename(old_label, new_label)
         if not ok:
             if was_current:
-                self.db = self.registry.open(old_label)
+                self.db = self._open_label_db(old_label)
             return False, message
         self._rename_pending_database(old_slug, new_slug)
         if was_current:

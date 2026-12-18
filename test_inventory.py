@@ -1,15 +1,23 @@
 """Offline unit tests: python3 -m unittest test_inventory -v
 (or plain: python3 test_inventory.py)"""
 
+import json
 import os
+import re
+import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.parse
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import cloud_agent
+import cloud_sync
 import inventory_db
 from inventory_db import (DEFAULT_DATABASE_LABEL, DatabaseRegistry,
                           InventoryDB, display_label, is_valid_gtin,
@@ -1083,6 +1091,805 @@ class TestCloudImportAndConfig(unittest.TestCase):
         finally:
             import shutil
             shutil.rmtree(td, ignore_errors=True)
+
+
+class FakeCloud:
+    """In-memory stand-in for the Worker inventory/sync API (no sockets)."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.rev = 1
+        self.databases = {}
+        self.categories = {}
+        self.products = {}
+        self.ops = {}
+        self.lookup_queue = {}
+        self.calls = []
+        self.mutation_log = []
+        self.audit_ignored = 0
+        self.offline = False
+        self.apply_then_fail = 0
+        self.force_error_status = 0
+
+    # -- helpers ---------------------------------------------------------
+    @staticmethod
+    def _now() -> str:
+        return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    def _next_rev(self) -> int:
+        self.rev += 1
+        return self.rev
+
+    def _blank_row(self, slug: str, upc: str) -> dict:
+        row = {field: "" for field in cloud_agent.TEXT_FIELDS}
+        row.update({
+            "db_slug": slug, "upc": upc, "lowest_price": None,
+            "highest_price": None, "lookup_status": "not_found",
+            "lookup_sources": "", "quantity_on_hand": 0,
+            "last_scanned_at": "", "created_at": self._now(),
+            "updated_at": self._now(), "rev": 0, "deleted": 0,
+            "created_by": "", "updated_by": "",
+        })
+        return row
+
+    def add_database(self, slug: str, label: str | None = None,
+                     sort_order: int = 0) -> dict:
+        row = {"slug": slug, "label": label or display_label(slug),
+               "sort_order": sort_order, "created_at": self._now(),
+               "updated_at": self._now(), "rev": self._next_rev(),
+               "deleted": 0}
+        self.databases[slug] = row
+        return row
+
+    def add_category(self, name: str) -> dict:
+        row = {"name": name, "rev": self._next_rev(), "deleted": 0}
+        self.categories[name] = row
+        return row
+
+    def seed_from_local(self, slug: str, row: dict) -> dict:
+        cloud_row = self._blank_row(slug, row["upc"])
+        for field in cloud_agent.ALL_FIELDS:
+            if field == "upc":
+                continue
+            cloud_row[field] = row.get(field)
+        cloud_row["lookup_status"] = row.get("lookup_status") or "not_found"
+        cloud_row["created_at"] = row.get("created_at") or self._now()
+        cloud_row["updated_at"] = row.get("updated_at") or self._now()
+        cloud_row["rev"] = self._next_rev()
+        cloud_row["created_by"] = "seed"
+        cloud_row["updated_by"] = "seed"
+        self.products[f"{slug}:{row['upc']}"] = cloud_row
+        return cloud_row
+
+    def product(self, slug: str, upc: str) -> dict | None:
+        row = self.products.get(f"{slug}:{upc}")
+        if not row or int(row.get("deleted") or 0):
+            return None
+        return row
+
+    def remote_scan(self, slug: str, upc: str, delta: int = 1) -> dict:
+        """Simulate another employee scanning on the web."""
+        row = self.products[f"{slug}:{upc}"]
+        row["quantity_on_hand"] = int(row.get("quantity_on_hand") or 0) + delta
+        row["rev"] = self._next_rev()
+        row["updated_at"] = self._now()
+        row["updated_by"] = "Other Employee"
+        return row
+
+    def remote_delete(self, slug: str, upc: str) -> None:
+        row = self.products[f"{slug}:{upc}"]
+        row["deleted"] = 1
+        row["rev"] = self._next_rev()
+        row["updated_at"] = self._now()
+        row["updated_by"] = "Other Employee"
+
+    def _maybe_fail(self) -> None:
+        if self.apply_then_fail > 0:
+            self.apply_then_fail -= 1
+            raise cloud_sync.CloudSyncError("Cloud connection failed: timed out")
+
+    # -- request dispatch ------------------------------------------------
+    def __call__(self, method: str, path: str, payload=None, timeout: int = 20):
+        with self.lock:
+            self.calls.append((method, path, json.loads(json.dumps(payload))
+                               if payload is not None else None))
+            if self.offline:
+                raise cloud_sync.CloudSyncError(
+                    "Cloud connection failed: offline")
+            if self.force_error_status:
+                raise cloud_sync.CloudSyncError(
+                    "Cloud request failed", self.force_error_status)
+            parsed = urllib.parse.urlsplit(path)
+            route = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            if method == "GET" and route == "/api/sync/changes":
+                return self._changes(int((qs.get("since") or ["0"])[0]))
+            if method == "GET" and route == "/api/sync/inventory/export":
+                return self._export()
+            if method == "POST" and route == "/api/sync/inventory/add":
+                return self._add(payload or {})
+            if method == "POST" and route == "/api/inventory/scan":
+                return self._scan(payload or {})
+            match = re.match(r"^/api/inventory/products/([^/]+)$", route)
+            if match:
+                upc = urllib.parse.unquote(match.group(1))
+                slug = (qs.get("db") or [""])[0]
+                if method == "PATCH":
+                    return self._patch(slug, upc, payload or {})
+                if method == "DELETE":
+                    return self._delete(slug, upc, payload or {})
+            raise cloud_sync.CloudSyncError(
+                f"Unexpected fake request: {method} {path}", 404)
+
+    def _changes(self, since: int) -> dict:
+        def newer(table):
+            return [dict(r) for r in table.values()
+                    if int(r.get("rev") or 0) > since]
+        return {"since": since, "rev": self.rev,
+                "inventory_databases": newer(self.databases),
+                "inventory_categories": newer(self.categories),
+                "inventory_products": newer(self.products),
+                "expirations": []}
+
+    def _export(self) -> dict:
+        dbs = sorted((d for d in self.databases.values()
+                      if not int(d.get("deleted") or 0)),
+                     key=lambda d: (int(d.get("sort_order") or 0),
+                                    str(d.get("label") or "").lower()))
+        cats = sorted((c["name"] for c in self.categories.values()
+                       if not int(c.get("deleted") or 0)), key=str.lower)
+        prods = [dict(p) for p in self.products.values()
+                 if not int(p.get("deleted") or 0)]
+        return {"ok": True, "rev": self.rev, "databases": [dict(d) for d in dbs],
+                "categories": cats, "products": prods}
+
+    def _add(self, payload: dict) -> dict:
+        out = {"ok": True, "databases_added": 0, "databases_skipped": 0,
+               "categories_added": 0, "products_added": 0,
+               "products_skipped": 0}
+        for d in payload.get("databases") or []:
+            slug = str(d.get("slug") or "").strip()
+            label = str(d.get("label") or slug).strip()
+            if not slug or slug in self.databases:
+                out["databases_skipped"] += 1
+                continue
+            self.databases[slug] = {
+                "slug": slug, "label": label,
+                "sort_order": int(d.get("sort_order") or 0),
+                "created_at": self._now(), "updated_at": self._now(),
+                "rev": self._next_rev(), "deleted": 0}
+            out["databases_added"] += 1
+        for raw in payload.get("categories") or []:
+            name = str(raw or "").replace("\t", " ").strip()
+            if not name or name in self.categories:
+                continue
+            self.categories[name] = {"name": name,
+                                     "rev": self._next_rev(), "deleted": 0}
+            out["categories_added"] += 1
+        active = {s for s, d in self.databases.items()
+                  if not int(d.get("deleted") or 0)}
+        for p in payload.get("products") or []:
+            slug = str(p.get("db_slug") or "").strip()
+            upc = str(p.get("upc") or "").strip()
+            key = f"{slug}:{upc}"
+            if (not slug or not upc.isdigit() or slug not in active
+                    or key in self.products):
+                out["products_skipped"] += 1
+                continue
+            row = self._blank_row(slug, upc)
+            for field in cloud_agent.ALL_FIELDS:
+                if field in ("upc", "lowest_price", "highest_price",
+                             "quantity_on_hand", "lookup_status"):
+                    continue
+                val = p.get(field)
+                if val is not None:
+                    row[field] = str(val)
+            for field in ("lowest_price", "highest_price"):
+                val = p.get(field)
+                if val is not None and val != "":
+                    try:
+                        row[field] = float(val)
+                    except (TypeError, ValueError):
+                        row[field] = None
+            row["quantity_on_hand"] = max(0, int(p.get("quantity_on_hand") or 0))
+            row["lookup_status"] = ("found" if p.get("lookup_status") == "found"
+                                    else "not_found")
+            row["created_at"] = str(p.get("created_at") or self._now())
+            row["updated_at"] = str(p.get("updated_at") or self._now())
+            row["last_scanned_at"] = str(p.get("last_scanned_at") or "")
+            row["rev"] = self._next_rev()
+            row["deleted"] = 0
+            row["created_by"] = ""
+            row["updated_by"] = ""
+            self.products[key] = row
+            out["products_added"] += 1
+        return out
+
+    def _scan(self, payload: dict) -> dict:
+        oid = str(payload.get("op_id") or "")
+        if oid and oid in self.ops:
+            return json.loads(json.dumps(self.ops[oid]))
+        slug = str(payload.get("db") or "").strip()
+        upc = str(payload.get("upc") or "").strip()
+        db = self.databases.get(slug)
+        if not db or int(db.get("deleted") or 0):
+            raise cloud_sync.CloudSyncError("Database not found.", 404)
+        if not upc.isdigit() or not (4 <= len(upc) <= 24):
+            raise cloud_sync.CloudSyncError("UPC/EAN must be 4-24 digits.", 400)
+        delta = int(payload.get("quantity_delta", 1) or 1)
+        if delta < 1:
+            raise cloud_sync.CloudSyncError("Invalid quantity delta.", 400)
+        audit = bool(payload.get("audit"))
+        force = bool(payload.get("force"))
+        has_base = ("base_rev" in payload
+                    and payload.get("base_rev") not in (None, ""))
+        base = int(payload["base_rev"]) if has_base else 0
+        key = f"{slug}:{upc}"
+        existing = self.products.get(key)
+        active = existing and not int(existing.get("deleted") or 0)
+        if has_base and not force and active \
+                and int(existing.get("rev") or 0) != base:
+            raise cloud_sync.CloudConflictError({"error": "conflict",
+                                                 "product": dict(existing)})
+        now = self._now()
+        actor = "Main Desktop"
+        if audit and not force and active:
+            self.audit_ignored += 1
+            resp = {
+                "product": dict(existing),
+                "lookup": {"queued": False, "attempted": False,
+                           "found": existing.get("lookup_status") == "found",
+                           "source": "", "had_error": False},
+                "audit": {"ignored": True, "added": False},
+            }
+            if oid:
+                self.ops[oid] = json.loads(json.dumps(resp))
+            return resp
+        rev = self._next_rev()
+        if existing is None:
+            row = self._blank_row(slug, upc)
+            row.update({
+                "quantity_on_hand": delta, "lookup_status": "not_found",
+                "last_scanned_at": now, "created_at": now, "updated_at": now,
+                "rev": rev, "deleted": 0, "created_by": actor,
+                "updated_by": actor,
+            })
+            self.products[key] = row
+        elif int(existing.get("deleted") or 0):
+            existing.update({
+                "quantity_on_hand": delta, "deleted": 0, "rev": rev,
+                "last_scanned_at": now, "updated_at": now,
+                "created_by": actor, "updated_by": actor,
+            })
+        else:
+            existing["quantity_on_hand"] = (
+                max(0, int(existing.get("quantity_on_hand") or 0)) + delta)
+            existing["last_scanned_at"] = now
+            existing["updated_at"] = now
+            existing["updated_by"] = actor
+            existing["rev"] = rev
+        final = self.products[key]
+        queued = final.get("lookup_status") != "found"
+        if queued:
+            self.lookup_queue[key] = True
+        self.mutation_log.append((oid, "scan"))
+        resp = {"product": dict(final),
+                "lookup": {"queued": queued, "attempted": False,
+                           "found": final.get("lookup_status") == "found",
+                           "source": "", "had_error": False}}
+        if audit:
+            resp["audit"] = {"ignored": False, "added": True, "forced": force}
+        if oid:
+            self.ops[oid] = json.loads(json.dumps(resp))
+        self._maybe_fail()
+        return resp
+
+    def _patch(self, slug: str, upc: str, payload: dict) -> dict:
+        oid = str(payload.get("op_id") or "")
+        if oid and oid in self.ops:
+            return json.loads(json.dumps(self.ops[oid]))
+        row = self.products.get(f"{slug}:{upc}")
+        if not row or int(row.get("deleted") or 0):
+            raise cloud_sync.CloudSyncError("Product not found.", 404)
+        for field in cloud_agent.EDITABLE_FIELDS:
+            if field not in payload:
+                continue
+            val = payload[field]
+            if field in ("lowest_price", "highest_price"):
+                row[field] = None if val in (None, "") else float(val)
+            elif field == "quantity_on_hand":
+                row[field] = max(0, int(val))
+            else:
+                row[field] = "" if val is None else str(val)
+        row["rev"] = self._next_rev()
+        row["updated_at"] = self._now()
+        row["updated_by"] = "Main Desktop"
+        self.mutation_log.append((oid, "patch"))
+        resp = {"product": dict(row)}
+        if oid:
+            self.ops[oid] = json.loads(json.dumps(resp))
+        self._maybe_fail()
+        return resp
+
+    def _delete(self, slug: str, upc: str, payload: dict) -> dict:
+        oid = str(payload.get("op_id") or "")
+        if oid and oid in self.ops:
+            return json.loads(json.dumps(self.ops[oid]))
+        row = self.products.get(f"{slug}:{upc}")
+        if not row or int(row.get("deleted") or 0):
+            raise cloud_sync.CloudSyncError("Product not found.", 404)
+        row["deleted"] = 1
+        row["rev"] = self._next_rev()
+        row["updated_at"] = self._now()
+        row["updated_by"] = "Main Desktop"
+        self.lookup_queue.pop(f"{slug}:{upc}", None)
+        self.mutation_log.append((oid, "delete"))
+        resp = {"ok": True, "db_slug": slug, "upc": upc}
+        if oid:
+            self.ops[oid] = json.loads(json.dumps(resp))
+        self._maybe_fail()
+        return resp
+
+
+class CloudAgentTestCase(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.mkdtemp()
+        self.registry = DatabaseRegistry(
+            base_dir=Path(self.td) / "databases")
+        self.cloud = FakeCloud()
+        self.events: list[dict] = []
+
+    def tearDown(self):
+        shutil.rmtree(self.td, ignore_errors=True)
+
+    # -- helpers ---------------------------------------------------------
+    def agent(self, cloud=None, registry=None):
+        cfg = cloud_sync.CloudConfig(url="https://fake.test", token="tok")
+        return cloud_agent.CloudAgent(
+            registry or self.registry, cfg, pull_interval=30.0,
+            emit=self.events.append, request=cloud or self.cloud,
+            reload_config=False)
+
+    def local_db(self, label: str) -> InventoryDB:
+        path = cloud_sync.local_db_path(self.registry, slugify(label))
+        return InventoryDB(str(path))
+
+    def seed_local(self, label: str, upc: str, qty: int = 1, **info) -> dict:
+        db = self.local_db(label)
+        payload = {"lookup_status": "found", "title": f"Product {upc}", **info}
+        db.record_scan(upc, payload, ["seed"], qty)
+        row = db.get(upc)
+        db.close()
+        return row
+
+
+class TestCloudAgent(CloudAgentTestCase):
+    def test_pull_adds_and_refreshes_cloud_rows(self):
+        slug = "chips"
+        self.cloud.add_database(slug, "Chips", 0)
+        self.cloud.add_category("Test Category")
+
+        # Local row identical to cloud -> linked (becomes cloud-tracked).
+        local_a = self.seed_local("Chips", "111111111111", qty=3,
+                                  title="Linked Chips")
+        self.cloud.seed_from_local(slug, local_a)
+        # Local row that differs from cloud (local-owned) -> never overwritten.
+        local_d = self.seed_local("Chips", "444444444444", qty=2,
+                                  title="My Local Title")
+        cloud_d = self.cloud.seed_from_local(slug, local_d)
+        cloud_d["title"] = "Their Cloud Title"
+        cloud_d["rev"] = self.cloud._next_rev()
+        # Cloud-only row + category + whole database.
+        cloud_only = {
+            **self.cloud._blank_row(slug, "222222222222"),
+            "title": "Cloud Item", "quantity_on_hand": 7,
+            "lookup_status": "found", "rev": self.cloud._next_rev(),
+            "created_at": self.cloud._now(), "updated_at": self.cloud._now(),
+        }
+        self.cloud.products[f"{slug}:222222222222"] = cloud_only
+        self.cloud.add_database("extra-aisle", "Extra Aisle", 1)
+        self.cloud.products[f"extra-aisle:333333333333"] = {
+            **self.cloud._blank_row("extra-aisle", "333333333333"),
+            "title": "Extra Thing", "quantity_on_hand": 4,
+            "lookup_status": "found", "rev": self.cloud._next_rev(),
+        }
+
+        agent = self.agent()
+        # Local Extra Aisle doesn't exist yet; seed local Chips db exists.
+        res = agent.tick()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["pulled"]["products_added"], 2)
+        self.assertEqual(res["pulled"]["databases_added"], 1)
+        self.assertEqual(res["pulled"]["categories_added"], 1)
+        self.assertEqual(agent._state["cloud_keys"].count(
+            f"{slug}:111111111111"), 1)
+
+        db = self.local_db("Chips")
+        try:
+            got_a = db.get("111111111111")
+            self.assertEqual(int(got_a["rev"]), int(
+                self.cloud.products[f"{slug}:111111111111"]["rev"]))
+            self.assertEqual(db.get("222222222222")["title"], "Cloud Item")
+            self.assertEqual(db.get("222222222222")["quantity_on_hand"], 7)
+            self.assertEqual(db.get("444444444444")["title"], "My Local Title")
+            self.assertEqual(int(db.get("444444444444")["rev"]), 0)
+        finally:
+            db.close()
+        extra_path = cloud_sync.local_db_path(self.registry, "extra-aisle")
+        self.assertTrue(extra_path.is_file())
+        extra_db = InventoryDB(str(extra_path))
+        try:
+            self.assertEqual(extra_db.get("333333333333")["title"],
+                             "Extra Thing")
+        finally:
+            extra_db.close()
+        cats = cloud_agent.CategoryRegistry(
+            base_dir=self.registry.base_dir).list_categories()
+        self.assertIn("Test Category", cats)
+
+        # A remote change to the cloud-tracked row refreshes locally.
+        target = self.cloud.products[f"{slug}:111111111111"]
+        target["title"] = "Renamed On Web"
+        target["quantity_on_hand"] = 12
+        target["rev"] = self.cloud._next_rev()
+        res2 = agent.tick()
+        self.assertEqual(res2["pulled"]["products_updated"], 1)
+        db = self.local_db("Chips")
+        try:
+            got = db.get("111111111111")
+            self.assertEqual(got["title"], "Renamed On Web")
+            self.assertEqual(got["quantity_on_hand"], 12)
+        finally:
+            db.close()
+
+    def test_outbox_scan_edit_qty_delete_replay(self):
+        slug = "chips"
+        self.cloud.add_database(slug, "Chips", 0)
+        local_a = self.seed_local("Chips", "111111111111", qty=3,
+                                  title="Original")
+        self.cloud.seed_from_local(slug, local_a)
+
+        agent = self.agent()
+        wrapped = cloud_agent.SyncedInventoryDB(
+            str(cloud_sync.local_db_path(self.registry, slug)), agent,
+            slug, "Chips")
+        try:
+            wrapped.record_scan("111111111111", None, [], 1)  # qty 4
+            wrapped.record_scan("999999999999", None, [], 1)  # new UPC
+            self.assertEqual(len(agent.pending_ops()), 2)
+            self.assertEqual(wrapped.get("111111111111")["quantity_on_hand"], 4)
+        finally:
+            wrapped.close()
+
+        res = agent.tick()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(agent.pending_ops(), [])
+        self.assertEqual(
+            self.cloud.products[f"{slug}:111111111111"]["quantity_on_hand"], 4)
+        new_row = self.cloud.products[f"{slug}:999999999999"]
+        self.assertEqual(new_row["quantity_on_hand"], 1)
+        self.assertEqual(new_row["lookup_status"], "not_found")
+        self.assertIn(f"{slug}:999999999999", self.cloud.lookup_queue)
+
+        # Real lookup enrichment on cloud + local scan should not lose data.
+        new_row["title"] = "Enriched Item"
+        new_row["lookup_status"] = "found"
+        new_row["rev"] = self.cloud._next_rev()
+
+        # Edit metadata + absolute quantity + delete through the wrapper.
+        wrapped = cloud_agent.SyncedInventoryDB(
+            str(cloud_sync.local_db_path(self.registry, slug)), agent,
+            slug, "Chips")
+        try:
+            wrapped.update_fields("111111111111", {"title": "Edited Name"})
+            wrapped.set_quantity("111111111111", 9)
+            agent.tick()
+            cloud_a = self.cloud.products[f"{slug}:111111111111"]
+            self.assertEqual(cloud_a["title"], "Edited Name")
+            self.assertEqual(cloud_a["quantity_on_hand"], 9)
+            self.assertEqual(wrapped.get("111111111111")["quantity_on_hand"], 9)
+
+            wrapped.delete("111111111111")
+            agent.tick()
+            self.assertEqual(int(
+                self.cloud.products[f"{slug}:111111111111"]["deleted"]), 1)
+            self.assertIsNone(wrapped.get("111111111111"))
+            self.assertEqual(agent.pending_ops(), [])
+        finally:
+            wrapped.close()
+
+    def test_pending_scan_delta_not_double_counted_on_additive_push(self):
+        slug = "chips"
+        self.cloud.add_database(slug, "Chips", 0)
+        # Local-only product with existing stock, then a local scan.
+        self.seed_local("Chips", "555555555555", qty=5, title="Local Only",
+                        lookup_status="not_found")
+        agent = self.agent()
+        wrapped = cloud_agent.SyncedInventoryDB(
+            str(cloud_sync.local_db_path(self.registry, slug)), agent,
+            slug, "Chips")
+        try:
+            wrapped.record_scan("555555555555", None, [], 1)  # local qty 6
+            self.assertEqual(wrapped.get("555555555555")["quantity_on_hand"], 6)
+        finally:
+            wrapped.close()
+        res = agent.tick()
+        self.assertTrue(res["ok"], res)
+        cloud_row = self.cloud.products[f"{slug}:555555555555"]
+        self.assertEqual(cloud_row["quantity_on_hand"], 6)
+        self.assertEqual(cloud_row["title"], "Local Only")
+        self.assertIn(f"{slug}:555555555555", self.cloud.lookup_queue)
+        # Local scan queue emptied; local qty matches cloud.
+        self.assertEqual(agent.pending_ops(), [])
+        db = self.local_db("Chips")
+        try:
+            self.assertEqual(db.get("555555555555")["quantity_on_hand"], 6)
+        finally:
+            db.close()
+
+    def test_offline_outbox_persists_across_restart_and_dedupes(self):
+        slug = "chips"
+        self.cloud.add_database(slug, "Chips", 0)
+        self.cloud.seed_from_local(
+            slug, self.seed_local("Chips", "111111111111", qty=2))
+        agent = self.agent()
+        wrapped = cloud_agent.SyncedInventoryDB(
+            str(cloud_sync.local_db_path(self.registry, slug)), agent,
+            slug, "Chips")
+        try:
+            self.cloud.offline = True
+            wrapped.record_scan("111111111111", None, [], 1)
+            wrapped.record_scan("111111111111", None, [], 1)
+            wrapped.record_scan("777777777777", None, [], 1)
+        finally:
+            wrapped.close()
+        # Two scans of the same UPC coalesce into one queued op (delta 2).
+        ops = agent.pending_ops()
+        self.assertEqual(len(ops), 2)
+        self.assertEqual(sum(int(op["body"].get("quantity_delta") or 0)
+                             for op in ops if op["upc"] == "111111111111"), 2)
+        res = agent.tick()
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["network_error"])
+        self.assertEqual(len(agent.pending_ops()), 2)
+        outbox_file = cloud_sync.outbox_path(self.registry)
+        self.assertTrue(outbox_file.is_file())
+        saved = json.loads(outbox_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(saved), 2)
+
+        # New process/agent resumes the persisted outbox.  Simulate a lost
+        # response after the server applied the mutation: the op retries with
+        # the same op_id and is deduped (no double quantity).
+        self.cloud.offline = False
+        self.cloud.apply_then_fail = 1
+        agent2 = self.agent()
+        self.assertEqual(len(agent2.pending_ops()), 2)
+        res2 = agent2.tick()
+        self.assertFalse(res2["ok"])
+        self.assertTrue(res2["network_error"])
+        # First op applied server-side but its response was lost: both ops
+        # are still queued and will retry with their original op_ids.
+        self.assertEqual(len(agent2.pending_ops()), 2)
+        op_ids = {op["op_id"] for op in agent2.pending_ops()}
+        res3 = agent2.tick()
+        self.assertTrue(res3["ok"], res3)
+        self.assertEqual(agent2.pending_ops(), [])
+        # 111111111111: cloud qty 2 + 2 = 4; 777777777777 created with qty 1.
+        self.assertEqual(
+            self.cloud.products[f"{slug}:111111111111"]["quantity_on_hand"], 4)
+        self.assertEqual(
+            self.cloud.products[f"{slug}:777777777777"]["quantity_on_hand"], 1)
+        # The retried op reused its original op_id and was not re-applied.
+        scans_applied = [oid for oid, action in self.cloud.mutation_log
+                         if action == "scan"]
+        self.assertEqual(len(scans_applied), len(set(scans_applied)))
+        self.assertTrue(op_ids & set(scans_applied))
+
+    def test_two_employees_scan_same_new_upc_converge(self):
+        slug = "chips"
+        self.cloud.add_database(slug, "Chips", 0)
+        # Two desktop copies (separate registries), same cloud.
+        td_a = tempfile.mkdtemp()
+        td_b = tempfile.mkdtemp()
+        try:
+            reg_a = DatabaseRegistry(base_dir=Path(td_a) / "databases")
+            reg_b = DatabaseRegistry(base_dir=Path(td_b) / "databases")
+            for reg in (reg_a, reg_b):
+                db = InventoryDB(str(cloud_sync.local_db_path(reg, slug)))
+                db.close()
+            agent_a = self.agent(registry=reg_a)
+            agent_b = self.agent(registry=reg_b)
+            db_a = cloud_agent.SyncedInventoryDB(
+                str(cloud_sync.local_db_path(reg_a, slug)), agent_a, slug,
+                "Chips")
+            db_b = cloud_agent.SyncedInventoryDB(
+                str(cloud_sync.local_db_path(reg_b, slug)), agent_b, slug,
+                "Chips")
+            try:
+                db_a.record_scan("888888888888", None, [], 1)
+                db_b.record_scan("888888888888", None, [], 1)
+            finally:
+                db_a.close()
+                db_b.close()
+            # Run both adapters (threads prove the lock/serialization holds).
+            threads = [
+                threading.Thread(target=agent_a.tick),
+                threading.Thread(target=agent_b.tick),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+            # Converge with another pull pass on both sides.
+            agent_a.tick()
+            agent_b.tick()
+            row = self.cloud.products[f"{slug}:888888888888"]
+            self.assertEqual(row["quantity_on_hand"], 2)
+            for agent, reg in ((agent_a, reg_a), (agent_b, reg_b)):
+                check = InventoryDB(str(cloud_sync.local_db_path(reg, slug)))
+                try:
+                    self.assertEqual(
+                        check.get("888888888888")["quantity_on_hand"], 2)
+                finally:
+                    check.close()
+        finally:
+            shutil.rmtree(td_a, ignore_errors=True)
+            shutil.rmtree(td_b, ignore_errors=True)
+
+    def test_audit_catalog_race_one_added_one_ignored(self):
+        slug = "chips"
+        self.cloud.add_database(slug, "Chips", 0)
+        td_a = tempfile.mkdtemp()
+        td_b = tempfile.mkdtemp()
+        try:
+            reg_a = DatabaseRegistry(base_dir=Path(td_a) / "databases")
+            reg_b = DatabaseRegistry(base_dir=Path(td_b) / "databases")
+            for reg in (reg_a, reg_b):
+                db = InventoryDB(str(cloud_sync.local_db_path(reg, slug)))
+                db.close()
+            agent_a = self.agent(registry=reg_a)
+            agent_b = self.agent(registry=reg_b)
+            db_a = cloud_agent.SyncedInventoryDB(
+                str(cloud_sync.local_db_path(reg_a, slug)), agent_a, slug,
+                "Chips", audit_getter=lambda: True)
+            db_b = cloud_agent.SyncedInventoryDB(
+                str(cloud_sync.local_db_path(reg_b, slug)), agent_b, slug,
+                "Chips", audit_getter=lambda: True)
+            try:
+                db_a.record_scan("121212121212", {"lookup_status": "not_found"},
+                                 [], 1)
+                db_b.record_scan("121212121212", {"lookup_status": "not_found"},
+                                 [], 1)
+            finally:
+                db_a.close()
+                db_b.close()
+            self.assertTrue(agent_a.pending_ops()[0]["body"].get("audit"))
+            self.assertTrue(agent_b.pending_ops()[0]["body"].get("audit"))
+            agent_a.tick()
+            agent_b.tick()
+            row = self.cloud.products[f"{slug}:121212121212"]
+            self.assertEqual(row["quantity_on_hand"], 1)
+            self.assertEqual(self.cloud.audit_ignored, 1)
+            self.assertEqual(agent_a.pending_ops(), [])
+            self.assertEqual(agent_b.pending_ops(), [])
+        finally:
+            shutil.rmtree(td_a, ignore_errors=True)
+            shutil.rmtree(td_b, ignore_errors=True)
+
+    def test_cloud_tombstone_only_deletes_cloud_tracked_rows(self):
+        slug = "chips"
+        self.cloud.add_database(slug, "Chips", 0)
+        tracked = self.seed_local("Chips", "111111111111", qty=2)
+        self.cloud.seed_from_local(slug, tracked)
+        local_only = self.seed_local("Chips", "222222222222", qty=3)
+        self.cloud.seed_from_local(slug, local_only)  # differ from local?
+        # Make the second row differ locally so it stays local-owned:
+        db = self.local_db("Chips")
+        try:
+            db.update_fields("222222222222", {"title": "Edited Locally"})
+        finally:
+            db.close()
+        agent = self.agent()
+        agent.tick()  # links row 1; keeps row 2 local-owned
+        self.cloud.remote_delete(slug, "111111111111")
+        self.cloud.remote_delete(slug, "222222222222")
+        res = agent.tick()
+        self.assertEqual(res["pulled"]["products_deleted"], 1)
+        db = self.local_db("Chips")
+        try:
+            self.assertIsNone(db.get("111111111111"))
+            self.assertIsNotNone(db.get("222222222222"))
+            self.assertEqual(db.get("222222222222")["title"], "Edited Locally")
+        finally:
+            db.close()
+
+    def test_delete_op_supersedes_pending_scans_and_edits(self):
+        slug = "chips"
+        self.cloud.add_database(slug, "Chips", 0)
+        self.cloud.seed_from_local(
+            slug, self.seed_local("Chips", "111111111111", qty=1))
+        agent = self.agent()
+        wrapped = cloud_agent.SyncedInventoryDB(
+            str(cloud_sync.local_db_path(self.registry, slug)), agent,
+            slug, "Chips")
+        try:
+            wrapped.record_scan("111111111111", None, [], 1)
+            wrapped.update_fields("111111111111", {"brand": "Queued Brand"})
+            self.assertEqual(len(agent.pending_ops()), 2)
+            wrapped.delete("111111111111")
+            ops = agent.pending_ops()
+            self.assertEqual([op["kind"] for op in ops], ["delete"])
+        finally:
+            wrapped.close()
+        res = agent.tick()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(int(
+            self.cloud.products[f"{slug}:111111111111"]["deleted"]), 1)
+        # The DELETE op did not get resurrected by stale scan/edit ops.
+        self.assertEqual(agent.pending_ops(), [])
+
+    def test_pause_blocks_ticks_and_auth_error_keeps_outbox(self):
+        slug = "chips"
+        self.cloud.add_database(slug, "Chips", 0)
+        self.cloud.seed_from_local(
+            slug, self.seed_local("Chips", "111111111111", qty=1))
+        agent = self.agent()
+        with agent.lock:
+            agent.enqueue_scan(slug, "111111111111", 1)
+        # Paused agent must not contact the cloud until resumed.
+        agent.pause(wait=True)
+        calls_before = len(self.cloud.calls)
+        res = agent.tick()
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(self.cloud.calls), calls_before)
+        self.assertEqual(len(agent.pending_ops()), 1)
+        agent.resume(reload=False)
+
+        # A 401/403 keeps queued ops (so a fixed token can replay them).
+        self.cloud.force_error_status = 401
+        res2 = agent.tick()
+        self.assertFalse(res2["ok"])
+        self.assertTrue(res2["auth_error"])
+        self.assertEqual(len(agent.pending_ops()), 1)
+        self.assertIn("auth error", agent._last_status)
+
+        self.cloud.force_error_status = 0
+        res3 = agent.tick()
+        self.assertTrue(res3["ok"], res3)
+        self.assertEqual(agent.pending_ops(), [])
+        self.assertEqual(
+            self.cloud.products[f"{slug}:111111111111"]["quantity_on_hand"], 2)
+
+    def test_wipe_refresh_resets_state_and_clears_outbox(self):
+        slug = "chips"
+        self.cloud.add_database(slug, "Chips", 0)
+        self.cloud.add_category("Cloud Category")
+        local = self.seed_local("Chips", "111111111111", qty=4)
+        self.cloud.seed_from_local(slug, local)
+        export = self.cloud._export()
+        # Pending local op + stale state exist before the wipe.
+        agent = self.agent()
+        with agent.lock:
+            agent.enqueue_scan(slug, "999999999999", 1)
+        cloud_sync.save_sync_state(self.registry, {
+            "rev": 1, "cloud_keys": [], "cloud_dbs": [],
+            "cloud_deleted_dbs": [], "cloud_categories": [], "updated_at": ""})
+        from unittest import mock
+        with mock.patch.object(cloud_sync, "export_cloud_inventory",
+                               return_value=export):
+            cloud_sync.wipe_local_refresh(
+                self.registry,
+                cloud_sync.CloudConfig(url="https://fake.test", token="tok"))
+        state = cloud_sync.load_sync_state(self.registry)
+        self.assertEqual(state["rev"], export["rev"])
+        self.assertIn(f"{slug}:111111111111", state["cloud_keys"])
+        self.assertIn("Cloud Category", state["cloud_categories"])
+        self.assertEqual(cloud_sync.load_outbox(self.registry), [])
+        db = self.local_db("Chips")
+        try:
+            self.assertEqual(db.get("111111111111")["quantity_on_hand"], 4)
+        finally:
+            db.close()
 
 
 if __name__ == "__main__":
