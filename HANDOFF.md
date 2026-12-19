@@ -50,7 +50,9 @@
   with `action:"relookup"` items, `_live_relookup_codes` dedupe, and
   `relookup` result events (no blocking network on the Tk thread). Tests:
   `TestBulkRelookup` (screen-order selection, all rows queued, already-queued
-  summary, empty-selection hint, live queue FIFO) → `test_inventory` 106/106.
+  summary, empty-selection hint, live queue FIFO) → `test_inventory` 106/106
+  at the time; **110/110 now** after the product-field, stock-warning and
+  schema-migration tests added 2026-12-19.
 - **Sync Data + toolbar layout + multi-user hardening** (2026-12-17) —
   desktop toolbar now keeps database selector / `+ New database` /
   `Edit databases…` / **Sync Data** on the top row; `Audit catalog` and
@@ -196,7 +198,7 @@
   (operator/device config + X-Device header), and background per-field
   conflict tests in `TestCloudAgent` (FakeCloud now implements `base_fields`
   conflicts). JS tests for `web/src` lookup/fields/outbox live in the
-  spoilage-tracker repo (`npm test`, 22 tests); they surfaced and fixed JS↔
+  spoilage-tracker repo (`npm test`, 22 tests then, 33 now); they surfaced and fixed JS↔
   Python drift: `gtin14("")`/last-14-digits, English-measure canonicalization
   + mg conversion, OFF `manufacturer`/`image_front_url`. Production Worker
   `1de27f80-f80f-4aec-b0e8-bd50d4271b31` + D1 migration 0005 applied.
@@ -371,12 +373,12 @@
   uses the matching D1 queue table `inventory_lookup_queue` and UI poller.
 - **Editable product details** (2026-12-15) — double-clicking a row opens
   `DetailPopover` as an editable form: every editable column of the products
-  table (`inventory_db.EDITABLE_FIELDS` — title, brand, manufacturer,
-  description, category, size, model, color, image_url, lowest/highest
-  price, currency, serving_size, allergens, ingredients, nutriments,
-  quantity_on_hand) is a prefilled text entry / text area. **Save changes**
-  validates (prices numeric-or-blank, quantity whole >= 0, nutriments valid
-  JSON or blank) and calls `InventoryDB.update_fields(upc, fields)` via the
+  table (`inventory_db.EDITABLE_FIELDS` — title, brand, vendor, description,
+  category, gpc_category, size, image_url, srp, cost, shelf_stock, back_stock,
+  allergens, ingredients, nutriments, quantity_on_hand) is a prefilled text
+  entry / text area. **Save changes** validates (SRP/Cost numeric-or-blank,
+  shelf/back/quantity whole >= 0, nutriments valid JSON or blank) and calls
+  `InventoryDB.update_fields(upc, fields)` via the
   app's `_save_product`, which logs the changed fields and refreshes the
   list. Read-only columns (upc, lookup_status, lookup_sources, timestamps)
   are never changed by edits. Explicit blanks clear a field (unlike the
@@ -532,7 +534,8 @@ python3 -m unittest test_inventory -v                # tests
   open, and extend TEXT_FIELDS + ALL_FIELDS + EDITABLE_FIELDS together).
 - Unit conversion (import): `to_english_measures(text, bare_grams=False)`
   in inventory_db.py is called by `lookup_chain()` for an imported `size`
-  (`bare_grams=True`) and `serving_size`. Never convert manual edits
+  (`bare_grams=True`); the old `serving_size` field was removed in the 2026-12-19
+  product-field change. Never convert manual edits
   (`update_fields`) or `nutriments` JSON. The conversion is idempotent, so
   re-running it on stored English data is a no-op. Add volume handling via
   `_METRIC_UNITS`/`ml_to_floz`; remember `_METRIC_MEASURE` needs a

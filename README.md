@@ -9,6 +9,17 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
 
 ## Features
 
+- **HID barcode scanner support** on Linux desktop with a Tkinter GUI and CLI.
+- **Product lookup** from Open Food Facts, UPCitemdb, OpenGtinDB and Open Library; unknown items are saved and queued for re-lookup.
+- **Labeled SQLite databases** — one per aisle/section, with a persistent per-database FIFO lookup queue.
+- **Current product fields** — Vendor, SRP, Cost, Shelf stock and Back stock on the main table and edit form (legacy fields auto-migrate with a backup).
+- **Stock recount warning** whenever shelf stock + back stock does not equal quantity on hand.
+- **Audit catalog** with green new-item and amber missed-item highlights, plus an **Anomalies** popup showing only those items; **Audit inventory** for units-on-hand counts.
+- **Multi-select, bulk re-lookup, quick category curation, CSV/JSON export** and search.
+- **Sync Data / Live Mode / background cloud sync** against the shared multi-user D1 inventory at `spoiled-rotten.date/inventory/`.
+
+## Detailed features
+
 - **Works with any HID barcode scanner** — no drivers, no vendor SDK.
 - **Product lookup** from several free, no-API-key public databases (the
   Open Food Facts family, UPCitemdb, OpenGtinDB, Open Library) checked in
