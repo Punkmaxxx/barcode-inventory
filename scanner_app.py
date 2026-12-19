@@ -41,8 +41,8 @@ import tkinter.font as tkfont
 
 from inventory_db import (ALL_FIELDS, DEFAULT_CATEGORIES,
                           DEFAULT_DATABASE_LABEL, DatabaseRegistry,
-                          CategoryRegistry, INTEGER_FIELDS, PRICE_FIELDS,
-                          TEXT_FIELDS, InventoryDB, display_label,
+                          CategoryRegistry, INTEGER_FIELDS, MAX_QUANTITY, PRICE_FIELDS,
+                          TEXT_FIELDS, InventoryDB, csv_safe, display_label,
                           gs1_verified_url, is_valid_gtin, lookup_chain,
                           normalize_code, slugify)
 
@@ -391,10 +391,14 @@ class DetailPopover(tk.Toplevel):
         btn_row.pack(fill="x", pady=(10, 0))
         self._mac_button(btn_row, "Save changes", self._save,
                          primary=True).pack(side="left", padx=(0, 8))
-        if row.get("image_url"):
+        image_url = urllib.parse.urlsplit(str(row.get("image_url") or "").strip())
+        image_url = (image_url.geturl()
+                     if image_url.scheme in ("http", "https") and image_url.netloc
+                     else "")
+        if image_url:
             self._mac_button(
                 btn_row, "Open product image",
-                lambda: webbrowser.open(self.row.get("image_url") or "")
+                lambda u=image_url: webbrowser.open(u)
             ).pack(side="left", padx=(0, 8))
         if self.on_refresh:
             self._mac_button(btn_row, "Re-lookup",
@@ -408,10 +412,10 @@ class DetailPopover(tk.Toplevel):
 
         # Optional thumbnail (fetched in a thread; Pillow only)
         self._img_label = None
-        if row.get("image_url") and Image is not None:
+        if image_url and Image is not None:
             self._img_label = tk.Label(outer, bg=MAC["card"])
             self._img_label.pack(pady=(8, 0))
-            url = row["image_url"]
+            url = image_url
 
             def _show(data):
                 if not self.winfo_exists():
@@ -517,10 +521,12 @@ class DetailPopover(tk.Toplevel):
             raw = str(fields.get(key, "")).strip()
             try:
                 n = int(raw) if raw != "" else (0 if key != "quantity_on_hand" else -1)
-            except ValueError:
+            except (ValueError, OverflowError):
                 return None, f"{labels[key]} must be a whole number."
             if n < 0:
                 return None, f"{labels[key]} cannot be negative."
+            if n > MAX_QUANTITY:
+                return None, f"{labels[key]} is too large."
             fields[key] = n
         nutr = fields.get("nutriments", "").strip()
         if nutr:
@@ -3849,7 +3855,8 @@ class ScannerApp:
                 writer = csv.DictWriter(fh, fieldnames=list(ALL_FIELDS),
                                         extrasaction="ignore")
                 writer.writeheader()
-                writer.writerows(rows)
+                writer.writerows({k: csv_safe(v) for k, v in row.items()}
+                                 for row in rows)
         else:
             Path(path).write_text(
                 json.dumps(rows, indent=2, ensure_ascii=False), encoding="utf-8")

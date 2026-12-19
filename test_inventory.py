@@ -218,9 +218,21 @@ class TestInventoryDB(DbTestCase):
             self.db.update_fields("012000161155", {"back_stock": "1.5"})
         with self.assertRaises(ValueError):
             self.db.update_fields("012000161155", {"quantity_on_hand": -5})
+        with self.assertRaises(ValueError):
+            self.db.update_fields("012000161155", {"quantity_on_hand": str(10**15)})
         rec = self.db.get("012000161155")
         self.assertEqual(rec["quantity_on_hand"], 2)
         self.assertEqual(rec["title"], "Test Water 1L")  # nothing changed
+
+    def test_set_quantity_rejects_invalid_and_huge_values(self):
+        self.db.record_scan("012000161155", dict(self.SAMPLE), ["upcitemdb"], 2)
+        with self.assertRaises(ValueError):
+            self.db.set_quantity("012000161155", "abc")
+        with self.assertRaises(ValueError):
+            self.db.set_quantity("012000161155", 10**15)
+        self.assertEqual(self.db.get("012000161155")["quantity_on_hand"], 2)
+        self.db.set_quantity("012000161155", -3)  # negative still clamps at 0
+        self.assertEqual(self.db.get("012000161155")["quantity_on_hand"], 0)
 
     def test_update_fields_missing_code(self):
         self.assertIsNone(self.db.update_fields("000000000000",
@@ -1893,7 +1905,8 @@ class FakeCloud:
         if existing is None:
             row = self._blank_row(slug, upc)
             row.update({
-                "quantity_on_hand": delta, "lookup_status": "not_found",
+                "quantity_on_hand": delta, "shelf_stock": delta,
+                "back_stock": 0, "lookup_status": "not_found",
                 "last_scanned_at": now, "created_at": now, "updated_at": now,
                 "rev": rev, "deleted": 0, "created_by": actor,
                 "updated_by": actor,
@@ -1901,13 +1914,16 @@ class FakeCloud:
             self.products[key] = row
         elif int(existing.get("deleted") or 0):
             existing.update({
-                "quantity_on_hand": delta, "deleted": 0, "rev": rev,
+                "quantity_on_hand": delta, "shelf_stock": delta,
+                "back_stock": 0, "deleted": 0, "rev": rev,
                 "last_scanned_at": now, "updated_at": now,
                 "created_by": actor, "updated_by": actor,
             })
         else:
             existing["quantity_on_hand"] = (
                 max(0, int(existing.get("quantity_on_hand") or 0)) + delta)
+            existing["shelf_stock"] = (
+                max(0, int(existing.get("shelf_stock") or 0)) + delta)
             existing["last_scanned_at"] = now
             existing["updated_at"] = now
             existing["updated_by"] = actor
@@ -2162,6 +2178,11 @@ class TestCloudAgent(CloudAgentTestCase):
             cloud_a = self.cloud.products[f"{slug}:111111111111"]
             self.assertEqual(cloud_a["title"], "Edited Name")
             self.assertEqual(cloud_a["quantity_on_hand"], 9)
+            self.assertEqual(cloud_a["shelf_stock"], 9)
+            self.assertEqual(cloud_a["back_stock"], 0)
+            self.assertEqual(
+                cloud_a["shelf_stock"] + cloud_a["back_stock"],
+                cloud_a["quantity_on_hand"])
             self.assertEqual(wrapped.get("111111111111")["quantity_on_hand"], 9)
 
             wrapped.delete("111111111111")

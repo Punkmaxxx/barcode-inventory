@@ -172,11 +172,17 @@ class SyncedInventoryDB(InventoryDB):
         with self.agent.lock:
             before = super().get(code)
             super().set_quantity(code, quantity)
-            if self.get(code) is not None:
-                prev_qty = int((before or {}).get("quantity_on_hand") or 0) \
-                    if before is not None else None
-                self.agent.enqueue_quantity(self.slug, code, int(quantity),
-                                            base_quantity=prev_qty)
+            rec = self.get(code)
+            if rec is not None:
+                prev = before or {}
+                payload = {
+                    "quantity_on_hand": int(rec["quantity_on_hand"]),
+                    "shelf_stock": int(rec["shelf_stock"]),
+                    "back_stock": int(rec["back_stock"]),
+                }
+                base = {key: prev[key] for key in payload if key in prev}
+                self.agent.enqueue_edit(self.slug, code, payload,
+                                        kind="qty", base_fields=base or None)
 
     def delete(self, code):
         if self.agent is None:

@@ -16,6 +16,7 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
 - **Stock recount warning** whenever shelf stock + back stock does not equal quantity on hand.
 - **Audit catalog** with green new-item and amber missed-item highlights, plus an **Anomalies** popup showing only those items; **Audit inventory** for units-on-hand counts.
 - **Multi-select, bulk re-lookup, quick category curation, CSV/JSON export** and search.
+- **Audit-hardened I/O** — quantity bounds (max 100,000,000), http(s)-only product image links, formula-neutralized CSV exports, and shelf/back stock kept in sync when setting quantities.
 - **Sync Data / Live Mode / background cloud sync** against the shared multi-user D1 inventory at `spoiled-rotten.date/inventory/`.
 
 ## Detailed features
@@ -546,7 +547,7 @@ to the SQLite databases and are git-ignored with the rest of `databases/`.
 ## Tests
 
 ```bash
-python3 -m unittest test_inventory -v   # 110 offline tests, incl. mocked-HTTP lookup mapping, bulk re-lookup selection, schema migration, stock warning (also runs under pytest if installed)
+python3 -m unittest test_inventory -v   # 111 offline tests, incl. mocked-HTTP lookup mapping, bulk re-lookup selection, schema migration, stock warning (also runs under pytest if installed)
 ```
 
 ## Troubleshooting

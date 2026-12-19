@@ -32,8 +32,9 @@ import json
 from pathlib import Path
 
 from inventory_db import (ALL_FIELDS, DatabaseRegistry, InventoryDB,
-                          display_label, gs1_verified_url, is_valid_gtin,
-                          lookup_and_report, normalize_code, slugify)
+                          csv_safe, display_label, gs1_verified_url,
+                          is_valid_gtin, lookup_and_report, normalize_code,
+                          slugify)
 
 HELP = """Commands:
   <UPC/EAN digits>        record a scan (looks up product info if new/unknown)
@@ -156,7 +157,8 @@ def export_db(db: InventoryDB, path: str) -> None:
             writer = csv.DictWriter(fh, fieldnames=list(ALL_FIELDS),
                                     extrasaction="ignore")
             writer.writeheader()
-            writer.writerows(rows)
+            writer.writerows({k: csv_safe(v) for k, v in row.items()}
+                             for row in rows)
     print(f"Exported {len(rows)} products to {path}")
 
 

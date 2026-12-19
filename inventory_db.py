@@ -957,6 +957,15 @@ TEXT_FIELDS = ("title", "brand", "vendor", "description", "category",
                "ingredients", "nutriments")
 PRICE_FIELDS = ("srp", "cost")
 INTEGER_FIELDS = ("shelf_stock", "back_stock", "quantity_on_hand")
+MAX_QUANTITY = 100_000_000
+
+
+def csv_safe(value):
+    """Neutralize spreadsheet formula prefixes before CSV export."""
+    if isinstance(value, str) and value and (
+            value[0] in "=+-@\t\r" or value.lstrip()[:1] in "=+-@"):
+        return "'" + value
+    return value
 ALL_FIELDS = ("upc", *TEXT_FIELDS, *PRICE_FIELDS, *INTEGER_FIELDS,
               "lookup_status", "lookup_sources", "last_scanned_at",
               "created_at", "updated_at")
@@ -1557,7 +1566,13 @@ class InventoryDB:
         return count
 
     def set_quantity(self, code: str, quantity: int) -> None:
-        new_total = max(0, int(quantity))
+        try:
+            new_total = int(quantity)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("Quantity must be a whole number (0 or more)")
+        if new_total > MAX_QUANTITY:
+            raise ValueError(f"Quantity is too large (max {MAX_QUANTITY:,})")
+        new_total = max(0, new_total)
         with self._lock:
             row = self.conn.execute(
                 "SELECT back_stock FROM products WHERE upc = ?", (code,)).fetchone()
@@ -1627,17 +1642,19 @@ class InventoryDB:
                 else:
                     try:
                         n = int(raw)
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, OverflowError):
                         label = {"quantity_on_hand": "quantity on hand",
                                  "shelf_stock": "shelf stock",
                                  "back_stock": "back stock"}[key]
                         raise ValueError(
                             f"{label} must be a whole number (0 or more)")
+                label = {"quantity_on_hand": "quantity on hand",
+                         "shelf_stock": "shelf stock",
+                         "back_stock": "back stock"}[key]
                 if n < 0:
-                    label = {"quantity_on_hand": "quantity on hand",
-                             "shelf_stock": "shelf stock",
-                             "back_stock": "back stock"}[key]
                     raise ValueError(f"{label} cannot be negative")
+                if n > MAX_QUANTITY:
+                    raise ValueError(f"{label} is too large (max {MAX_QUANTITY:,})")
                 updates[key] = n
             else:
                 updates[key] = "" if value is None else str(value)

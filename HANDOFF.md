@@ -21,7 +21,7 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
-- `python3 -m unittest test_inventory`: **110/110 tests pass** (and clean under
+- `python3 -m unittest test_inventory`: **111/111 tests pass** (and clean under
   `-W error::ResourceWarning` since 2026-12-18, after closing unclosed
   `HTTPError` response bodies in the provider 404 paths, `lookup_chain`'s
   exception handler, and `cloud_sync.py` HTTP errors).
@@ -40,7 +40,14 @@
   Audit catalog mode, and an **Anomalies** button opens a popup listing just
   those new/missing rows with a per-DB reset. Web `/inventory/` mirrors all of
   this and adds compact mobile cards plus a read-only scrollable mobile Table
-  mode (view + heading sort only). Tests: `test_inventory` **110/110**.
+  mode (view + heading sort only). Tests: `test_inventory` **111/111**.
+- **Code audit hardening (2026-12-19)** — `set_quantity` now sends `shelf_stock`
+  and `back_stock` with `quantity_on_hand` so cloud and local totals always
+  match; quantities are capped at 100,000,000 and non-numeric/oversized input
+  is rejected cleanly (`set_quantity` and `update_fields`); `DetailPopover`
+  opens/fetches product images only for `http:`/`https:` URLs; CSV exports
+  neutralize formula-leading cells (`=`, `+`, `-`, `@`, tab/CR) via
+  `csv_safe`; `test_inventory` added a quantity-bounds test (**111/111**).
 - **Multi-select Re-lookup (2026-12-18)** — `_selected_codes()` returns every
   selected Treeview row in current on-screen order; `↻ Re-lookup` now queues
   **all** selected rows through the existing per-database FIFO lookup queue
@@ -51,8 +58,8 @@
   `relookup` result events (no blocking network on the Tk thread). Tests:
   `TestBulkRelookup` (screen-order selection, all rows queued, already-queued
   summary, empty-selection hint, live queue FIFO) → `test_inventory` 106/106
-  at the time; **110/110 now** after the product-field, stock-warning and
-  schema-migration tests added 2026-12-19.
+  at the time; **111/111 now** after the product-field, stock-warning,
+  schema-migration and audit-hardening tests added 2026-12-19.
 - **Sync Data + toolbar layout + multi-user hardening** (2026-12-17) —
   desktop toolbar now keeps database selector / `+ New database` /
   `Edit databases…` / **Sync Data** on the top row; `Audit catalog` and
