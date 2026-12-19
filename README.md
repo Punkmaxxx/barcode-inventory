@@ -13,10 +13,24 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
 - **Product lookup** from Open Food Facts, UPCitemdb, OpenGtinDB and Open Library; unknown items are saved and queued for re-lookup.
 - **Labeled SQLite databases** — one per aisle/section, with a persistent per-database FIFO lookup queue.
 - **Current product fields** — Vendor, SRP, Cost, Shelf stock and Back stock on the main table and edit form (legacy fields auto-migrate with a backup).
+- **Undo changes… (per-user recent edits)** — opens a query window listing
+  the last 4 edits by the current desktop user in the current database
+  (`edit_history` table in each SQLite file; keyed by OS login unless
+  `INVENTORY_UNDO_USER` overrides it). Select one change — scan addition,
+  quantity/field edit or delete — and press **Undo selected change**. Undoing
+  a scan that created a new product removes it; undoing an edit restores only
+  the fields that edit changed; undoing a delete restores the full snapshot
+  and, with cloud sync on, queues `POST /api/inventory/products/:upc/restore`
+  so the cloud row is resurrected. A newer edit to the same field blocks the
+  older undo with a conflict message (`Undo the newer edit(s) first`);
+  history is isolated per user, keeps 20 rows per user/database, clears on
+  Clear database and is not copied by database copies. Live Mode reports
+  that undo is local-mode only (use the web app's Undo changes… there).
 - **Stock recount warning** whenever shelf stock + back stock does not equal quantity on hand.
 - **Audit catalog** with green new-item and amber missed-item highlights, plus an **Anomalies** popup showing only those items; **Audit inventory** for units-on-hand counts.
 - **Multi-select, bulk re-lookup, quick category curation, CSV/JSON export** and search.
 - **Audit-hardened I/O** — quantity bounds (max 100,000,000), http(s)-only product image links, formula-neutralized CSV exports, and shelf/back stock kept in sync when setting quantities.
+- **Undo changes…** — a per-user query window lists the last 4 edits in the current aisle database (scans, quantity/field edits, deletes) for selective undo; newer edits to the same field block stale undos with a clear conflict message, and undoing a delete queues an explicit cloud restore so restored products come back on other devices too.
 - **Sync Data / Live Mode / background cloud sync** against the shared multi-user D1 inventory at `spoiled-rotten.date/inventory/`.
 
 ## Detailed features

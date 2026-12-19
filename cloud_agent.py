@@ -134,21 +134,24 @@ class SyncedInventoryDB(InventoryDB):
         except Exception:
             return False
 
-    def record_scan(self, code, info=None, sources=None, quantity_delta=1):
+    def record_scan(self, code, info=None, sources=None, quantity_delta=1,
+                    history=True):
         if self.agent is not None and int(quantity_delta) > 0:
             with self.agent.lock:
-                rec = super().record_scan(code, info, sources, quantity_delta)
+                rec = super().record_scan(code, info, sources, quantity_delta,
+                                          history=history)
                 self.agent.enqueue_scan(self.slug, code, quantity_delta,
                                         audit=self._audit(), label=self.label)
                 return rec
-        return super().record_scan(code, info, sources, quantity_delta)
+        return super().record_scan(code, info, sources, quantity_delta,
+                                   history=history)
 
-    def update_fields(self, code, fields, base_fields=None):
+    def update_fields(self, code, fields, base_fields=None, history=True):
         if self.agent is None:
-            return super().update_fields(code, fields)
+            return super().update_fields(code, fields, history=history)
         with self.agent.lock:
             before = super().get(code)
-            rec = super().update_fields(code, fields)
+            rec = super().update_fields(code, fields, history=history)
             if rec is not None:
                 payload = editable_payload(fields)
                 if payload:
@@ -166,12 +169,12 @@ class SyncedInventoryDB(InventoryDB):
                                                 base_fields=send_base or None)
             return rec
 
-    def set_quantity(self, code, quantity):
+    def set_quantity(self, code, quantity, history=True):
         if self.agent is None:
-            return super().set_quantity(code, quantity)
+            return super().set_quantity(code, quantity, history=history)
         with self.agent.lock:
             before = super().get(code)
-            super().set_quantity(code, quantity)
+            super().set_quantity(code, quantity, history=history)
             rec = self.get(code)
             if rec is not None:
                 prev = before or {}
@@ -184,14 +187,26 @@ class SyncedInventoryDB(InventoryDB):
                 self.agent.enqueue_edit(self.slug, code, payload,
                                         kind="qty", base_fields=base or None)
 
-    def delete(self, code):
+    def delete(self, code, history=True):
         if self.agent is None:
-            return super().delete(code)
+            return super().delete(code, history=history)
         with self.agent.lock:
-            removed = super().delete(code)
+            removed = super().delete(code, history=history)
             if removed:
                 self.agent.enqueue_delete(self.slug, code)
             return removed
+
+    def restore_product(self, rec):
+        """Restore a deleted row locally and queue an explicit cloud restore."""
+        if self.agent is None:
+            return super().restore_product(rec)
+        with self.agent.lock:
+            restored = super().restore_product(rec)
+            if restored:
+                upc = str(rec.get("upc") or "")
+                row = self.get(upc) or rec
+                self.agent.enqueue_restore(self.slug, upc, row)
+            return restored
 
 
 class CloudAgent:
@@ -404,6 +419,11 @@ class CloudAgent:
                 f"{urllib.parse.quote(upc, safe='')}"
                 f"?db={urllib.parse.quote(db_slug, safe='')}")
 
+    def _path_product_restore(self, db_slug: str, upc: str) -> str:
+        return (f"/api/inventory/products/"
+                f"{urllib.parse.quote(upc, safe='')}/restore"
+                f"?db={urllib.parse.quote(db_slug, safe='')}")
+
     def enqueue_edit(self, db_slug: str, upc: str, fields: dict,
                      kind: str = "edit", base_fields: dict | None = None) -> dict:
         """Queue a cloud product PATCH (field edits / absolute quantity)."""
@@ -460,6 +480,27 @@ class CloudAgent:
             body = {"db": db_slug}
             op = self._new_op("delete", "DELETE",
                               self._path_product(db_slug, upc), body,
+                              db_slug, upc)
+            self._outbox.append(op)
+            self._save_outbox_locked()
+            self._wake_worker()
+            self._emit_status()
+            return op
+
+    def enqueue_restore(self, db_slug: str, upc: str, product: dict) -> dict:
+        """Queue an explicit cloud restore of a deleted product snapshot.
+
+        Supersedes pending local ops for the same product so a pending delete
+        cannot re-delete the row after the undo.
+        """
+        with self.lock:
+            self._outbox = [
+                op for op in self._outbox
+                if not (op.get("db_slug") == db_slug and op.get("upc") == upc)
+            ]
+            body = {"db": db_slug, "product": dict(product or {})}
+            op = self._new_op("restore", "POST",
+                              self._path_product_restore(db_slug, upc), body,
                               db_slug, upc)
             self._outbox.append(op)
             self._save_outbox_locked()
@@ -583,7 +624,7 @@ class CloudAgent:
                             cloud_keys.discard(key)
                             if (local is not None
                                     and int(local.get("rev") or 0) > 0):
-                                if db.delete(upc):
+                                if db.delete(upc, history=False):
                                     summary["products_deleted"] += 1
                                     changed.add(slug)
                             continue
@@ -684,7 +725,7 @@ class CloudAgent:
                     if key in cloud_keys:
                         continue
                     ops = pending_by_key.get(key, [])
-                    if any(op.get("kind") == "delete" for op in ops):
+                    if any(op.get("kind") in ("delete", "restore") for op in ops):
                         continue
                     if any(op.get("kind") == "scan"
                            and bool((op.get("body") or {}).get("audit"))
@@ -868,7 +909,7 @@ class CloudAgent:
                                     if s
                                 ]
                                 if info or sources:
-                                    db.record_scan(upc, info, sources, 0)
+                                    db.record_scan(upc, info, sources, 0, history=False)
                             if not pending_edit \
                                     and product.get("quantity_on_hand") is not None:
                                 try:
@@ -883,7 +924,7 @@ class CloudAgent:
                                         and target != int(
                                             local_row.get("quantity_on_hand")
                                             or 0):
-                                    db.set_quantity(upc, target)
+                                    db.set_quantity(upc, target, history=False)
                                 if target is not None \
                                         and product.get("shelf_stock") is not None \
                                         and product.get("back_stock") is not None:
@@ -893,7 +934,7 @@ class CloudAgent:
                                         db.update_fields(upc, {
                                             "shelf_stock": shelf,
                                             "back_stock": back,
-                                        })
+                                        }, history=False)
                                     except (TypeError, ValueError):
                                         pass
                             db.update_cloud_meta(
@@ -973,7 +1014,8 @@ class CloudAgent:
                             if path.is_file():
                                 db = InventoryDB(str(path))
                                 try:
-                                    db.update_fields(str(op.get("upc") or ""), adopt)
+                                    db.update_fields(str(op.get("upc") or ""), adopt,
+                                                     history=False)
                                 finally:
                                     db.close()
                         except (sqlite3.Error, OSError, ValueError):

@@ -11,7 +11,9 @@ re-run the lookup later to fill the details in.
 
 from __future__ import annotations
 
+import getpass
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -952,6 +954,47 @@ CREATE TABLE IF NOT EXISTS pending_lookups (
 );
 """
 
+EDIT_HISTORY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS edit_history (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    username     TEXT NOT NULL,
+    actor        TEXT NOT NULL DEFAULT '',
+    action       TEXT NOT NULL,
+    target       TEXT NOT NULL DEFAULT '',
+    summary      TEXT NOT NULL DEFAULT '',
+    before_json  TEXT NOT NULL DEFAULT '',
+    after_json   TEXT NOT NULL DEFAULT '',
+    changes_json TEXT NOT NULL DEFAULT '{}',
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_edit_history_user ON edit_history(username, id DESC);
+"""
+
+
+def desktop_history_user() -> str:
+    """Stable local user key for per-user undo history (desktop has no login)."""
+    override = (os.environ.get("INVENTORY_UNDO_USER")
+                or os.environ.get("SPOILAGE_UNDO_USER") or "").strip()
+    if override:
+        return override.lower()[:100]
+    try:
+        name = getpass.getuser()
+    except Exception:
+        name = os.environ.get("USER") or os.environ.get("USERNAME") or "local"
+    return (str(name).strip() or "local").lower()[:100]
+
+
+def desktop_history_actor() -> str:
+    override = (os.environ.get("INVENTORY_UNDO_USER")
+                or os.environ.get("SPOILAGE_UNDO_USER") or "").strip()
+    if override:
+        return override[:80]
+    try:
+        name = getpass.getuser()
+    except Exception:
+        name = os.environ.get("USER") or os.environ.get("USERNAME") or "local"
+    return str(name).strip() or "local"
+
 TEXT_FIELDS = ("title", "brand", "vendor", "description", "category",
                "gpc_category", "size", "image_url", "allergens",
                "ingredients", "nutriments")
@@ -1203,6 +1246,11 @@ class DatabaseRegistry:
             dst = sqlite3.connect(str(dst_path))
             try:
                 src.backup(dst)
+                try:
+                    dst.execute("DELETE FROM edit_history")
+                except sqlite3.Error:
+                    pass
+                dst.commit()
             finally:
                 dst.close()
         finally:
@@ -1257,8 +1305,237 @@ class InventoryDB:
         with self._lock:
             self.conn.execute(SCHEMA)
             self.conn.execute(PENDING_SCHEMA)
+            for _stmt in EDIT_HISTORY_SCHEMA.strip().split(";"):
+                if _stmt.strip():
+                    self.conn.execute(_stmt)
             self._migrate_columns()
             self.conn.commit()
+
+    # -- per-user undo history -------------------------------------------
+    HISTORY_MAX_KEEP = 20
+
+    def history_username(self) -> str:
+        return str(getattr(self, "history_user", "") or desktop_history_user()).strip().lower()[:100]
+
+    def history_actor(self) -> str:
+        return str(getattr(self, "history_actor_name", "") or desktop_history_actor())[:80]
+
+    def _history_changes(self, before: dict | None, after: dict | None,
+                         fields=None) -> dict:
+        fields = tuple(fields) if fields is not None else EDITABLE_FIELDS
+        out = {}
+        for field in fields:
+            if field not in EDITABLE_FIELDS:
+                continue
+            b = before.get(field) if before else None
+            a = after.get(field) if after else None
+            if not self._history_values_equal(field, b, a):
+                out[field] = {"before": b, "after": a}
+        return out
+
+    @staticmethod
+    def _history_values_equal(field: str, a, b) -> bool:
+        def norm(v):
+            if field in PRICE_FIELDS:
+                if v in (None, ""):
+                    return None
+                try:
+                    return float(v)
+                except (TypeError, ValueError):
+                    return None
+            if field in INTEGER_FIELDS:
+                try:
+                    return int(v or 0)
+                except (TypeError, ValueError):
+                    return 0
+            return "" if v is None else str(v)
+        return norm(a) == norm(b)
+
+    @staticmethod
+    def _history_label(field: str) -> str:
+        return {
+            "title": "Title", "brand": "Brand", "vendor": "Vendor",
+            "description": "Description", "category": "Category",
+            "gpc_category": "GS1 category", "size": "Size",
+            "image_url": "Image URL", "allergens": "Allergens",
+            "ingredients": "Ingredients", "nutriments": "Nutrition",
+            "srp": "SRP", "cost": "Cost",
+            "quantity_on_hand": "Quantity", "shelf_stock": "Shelf stock",
+            "back_stock": "Back stock",
+        }.get(field, field)
+
+    @staticmethod
+    def _history_value_text(value) -> str:
+        if value is None or value == "":
+            return "—"
+        text = str(value)
+        return text if len(text) <= 32 else text[:29] + "…"
+
+    def _record_history_locked(self, action: str, target: str, summary: str,
+                               before, after, changes: dict | None = None) -> None:
+        self.conn.execute(
+            "INSERT INTO edit_history (username, actor, action, target, summary, "
+            "before_json, after_json, changes_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                self.history_username(), self.history_actor(),
+                str(action)[:80], str(target)[:120], str(summary)[:400],
+                "" if before is None else json.dumps(before, sort_keys=True, default=str),
+                "" if after is None else json.dumps(after, sort_keys=True, default=str),
+                json.dumps(changes or {}, sort_keys=True, default=str),
+                self._now(),
+            ),
+        )
+        self.conn.execute(
+            "DELETE FROM edit_history WHERE username = ? AND id NOT IN "
+            "(SELECT id FROM edit_history WHERE username = ? ORDER BY id DESC LIMIT ?)",
+            (self.history_username(), self.history_username(), self.HISTORY_MAX_KEEP),
+        )
+        self.conn.commit()
+
+    def _inventory_history_summary(self, kind: str, before: dict | None,
+                                   after: dict | None, changes: dict, upc: str) -> str:
+        title = ((after or {}).get("title") or (before or {}).get("title") or upc)
+        bits = []
+        for field, change in list((changes or {}).items())[:4]:
+            bits.append(f"{self._history_label(field)} "
+                        f"{self._history_value_text(change.get('before'))} → "
+                        f"{self._history_value_text(change.get('after'))}")
+        if before is None:
+            qty = (after or {}).get("quantity_on_hand", 0)
+            return f"Added product {title} (UPC {upc}) · qty {qty}"
+        if after is None:
+            qty = (before or {}).get("quantity_on_hand", 0)
+            return f"Deleted product {title} (UPC {upc}) · qty {qty}"
+        label = {"quantity": "Quantity", "scan": "Scan", "edit": "Edit"}.get(kind, "Edit")
+        return f"{label} · {title} (UPC {upc})" + (" — " + ", ".join(bits) if bits else "")
+
+    def recent_edits(self, limit: int = 4, username: str | None = None) -> list[dict]:
+        """Newest-first recent edits for the current desktop user."""
+        username = (username or self.history_username()).strip().lower()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT id, action, target, summary, actor, created_at, changes_json "
+                "FROM edit_history WHERE username = ? ORDER BY id DESC LIMIT ?",
+                (username, max(1, min(int(limit or 4), 20))),
+            ).fetchall()
+        out = []
+        for row in rows:
+            entry = dict(row)
+            try:
+                entry["changes"] = json.loads(entry.get("changes_json") or "{}")
+            except ValueError:
+                entry["changes"] = {}
+            out.append(entry)
+        return out
+
+    def undo_history_entry(self, history_id: int, username: str | None = None) -> tuple[bool, str]:
+        """Selectively undo one recent edit belonging to the current user."""
+        username = (username or self.history_username()).strip().lower()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM edit_history WHERE id = ? AND username = ?",
+                (int(history_id), username),
+            ).fetchone()
+            if row is None:
+                return False, "That edit is no longer available to undo (it may already be undone)."
+            entry = dict(row)
+
+            def parse(raw):
+                if not raw:
+                    return None
+                try:
+                    return json.loads(raw)
+                except ValueError:
+                    return None
+
+            before = parse(entry.get("before_json"))
+            after = parse(entry.get("after_json"))
+            try:
+                changes = json.loads(entry.get("changes_json") or "{}") or {}
+            except ValueError:
+                changes = {}
+            target = str(entry.get("target") or "")
+
+            if before is None:
+                # Undo adding a new product (scan): delete it if still unchanged.
+                current = self.get(target)
+                if current is None:
+                    return False, (f"Cannot undo this addition: product {target} is no longer "
+                                   "in the database. Undo the newer deletion first.")
+                after_row = after or {}
+                for field in INTEGER_FIELDS:
+                    if field not in after_row:
+                        continue
+                    if not self._history_values_equal(field, current.get(field), after_row.get(field)):
+                        return False, (f"Cannot undo this addition: "
+                                       f"{self._history_label(field)} is now {current.get(field)} "
+                                       f"(was {after_row.get(field)} when added). "
+                                       "Undo the newer change first.")
+                if not self.delete(target, history=False):
+                    return False, f"Could not remove product {target}."
+                msg = f"Undid: {entry.get('summary') or entry.get('action')}."
+            elif after is None:
+                # Undo a deletion: restore the before snapshot.
+                if self.get(target) is not None:
+                    return False, (f"Cannot undo this deletion: a product with UPC {target} "
+                                   "already exists. Undo the newer addition first.")
+                if not isinstance(before, dict) or not self.restore_product(before):
+                    return False, "Could not restore the deleted product snapshot."
+                msg = f"Undid: {entry.get('summary') or entry.get('action')}."
+            else:
+                current = self.get(target)
+                if current is None:
+                    return False, (f"Cannot undo this edit: product {target} is no longer "
+                                   "in the database. Undo the newer deletion first.")
+                fields = [f for f in changes.keys() if f in EDITABLE_FIELDS]
+                if not fields:
+                    return False, "This history entry has no reversible field changes."
+                conflicts = []
+                for field in fields:
+                    change = changes.get(field) or {}
+                    recorded_after = change.get("after")
+                    if not self._history_values_equal(field, current.get(field), recorded_after):
+                        conflicts.append(
+                            f"{self._history_label(field)} is now {self._history_value_text(current.get(field))} "
+                            f"(was {self._history_value_text(recorded_after)})")
+                if conflicts:
+                    return False, ("Cannot undo this edit: " + "; ".join(conflicts[:4]) +
+                                   " changed later. Undo the newer edit(s) first.")
+                restore_fields = {}
+                for field in fields:
+                    change = changes.get(field) or {}
+                    before_value = change.get("before")
+                    if not self._history_values_equal(field, current.get(field), before_value):
+                        restore_fields[field] = before_value
+                if restore_fields:
+                    try:
+                        self.update_fields(target, restore_fields, history=False)
+                    except ValueError as exc:
+                        return False, f"Cannot undo this edit: {exc}"
+                msg = f"Undid: {entry.get('summary') or entry.get('action')}."
+            self.conn.execute("DELETE FROM edit_history WHERE id = ?", (int(history_id),))
+            self.conn.commit()
+        return True, msg
+
+    def restore_product(self, rec: dict) -> bool:
+        """Restore a full product snapshot (used when undoing a delete)."""
+        if not isinstance(rec, dict) or not str(rec.get("upc") or "").strip():
+            return False
+        with self._lock:
+            table_cols = {r[1] for r in self.conn.execute(
+                "PRAGMA table_info(products)").fetchall()}
+            cols = [c for c in rec.keys() if c in table_cols]
+            if "upc" not in cols:
+                cols.insert(0, "upc")
+            vals = [rec.get(c) for c in cols]
+            placeholders = ", ".join("?" for _ in cols)
+            self.conn.execute(
+                f"INSERT OR REPLACE INTO products ({', '.join(cols)}) VALUES ({placeholders})",
+                vals,
+            )
+            self.conn.commit()
+        return True
 
     # -- internal helpers -------------------------------------------------
     def _backup_before_field_migration(self) -> None:
@@ -1338,7 +1615,7 @@ class InventoryDB:
     # -- writes -----------------------------------------------------------
     def record_scan(self, code: str, info: dict | None = None,
                     sources: list[str] | None = None,
-                    quantity_delta: int = 1) -> dict:
+                    quantity_delta: int = 1, history: bool = True) -> dict:
         """Insert or update one scanned code.
 
         Existing non-empty fields are never overwritten by empty lookup
@@ -1349,6 +1626,7 @@ class InventoryDB:
             cur = self.conn.execute(
                 "SELECT * FROM products WHERE upc = ?", (code,))
             row = cur.fetchone()
+            before_row = dict(row) if row is not None else None
             if row is None:
                 values = {f: "" for f in TEXT_FIELDS}
                 values.update({k: v for k, v in (info or {}).items()
@@ -1425,7 +1703,25 @@ class InventoryDB:
                     f"UPDATE products SET {', '.join(sets)} WHERE upc = ?",
                     params)
             self.conn.commit()
-            return self.get(code) or {}
+            after_row = self.get(code) or {}
+            if history:
+                if before_row is None:
+                    self._record_history_locked(
+                        "scan", code,
+                        self._inventory_history_summary("scan", None, after_row, {}, code),
+                        None, after_row, {},
+                    )
+                else:
+                    changes = self._history_changes(before_row, after_row)
+                    if changes:
+                        only_qty = all(f in INTEGER_FIELDS for f in changes)
+                        kind = "quantity" if only_qty else "edit"
+                        self._record_history_locked(
+                            kind, code,
+                            self._inventory_history_summary(kind, before_row, after_row, changes, code),
+                            before_row, after_row, changes,
+                        )
+            return after_row
 
     # -- persistent per-database lookup queue -----------------------------
     def queue_lookup(self, code: str) -> bool:
@@ -1565,7 +1861,7 @@ class InventoryDB:
                 count += 1
         return count
 
-    def set_quantity(self, code: str, quantity: int) -> None:
+    def set_quantity(self, code: str, quantity: int, history: bool = True) -> None:
         try:
             new_total = int(quantity)
         except (TypeError, ValueError, OverflowError):
@@ -1574,6 +1870,7 @@ class InventoryDB:
             raise ValueError(f"Quantity is too large (max {MAX_QUANTITY:,})")
         new_total = max(0, new_total)
         with self._lock:
+            before = self.get(code)
             row = self.conn.execute(
                 "SELECT back_stock FROM products WHERE upc = ?", (code,)).fetchone()
             old_back = max(0, int((row["back_stock"] if row else 0) or 0))
@@ -1584,29 +1881,48 @@ class InventoryDB:
                 "back_stock = ?, updated_at = ? WHERE upc = ?",
                 (new_total, new_shelf, new_back, self._now(), code))
             self.conn.commit()
+            after = self.get(code)
+            if history and before and after:
+                changes = self._history_changes(before, after, INTEGER_FIELDS)
+                if changes:
+                    self._record_history_locked(
+                        "quantity", code,
+                        self._inventory_history_summary("quantity", before, after, changes, code),
+                        before, after, changes,
+                    )
 
-    def delete(self, code: str) -> bool:
+    def delete(self, code: str, history: bool = True) -> bool:
         with self._lock:
+            before = self.get(code)
             self.conn.execute(
                 "DELETE FROM pending_lookups WHERE upc = ?", (code,))
             cur = self.conn.execute(
                 "DELETE FROM products WHERE upc = ?", (code,))
             self.conn.commit()
+            if cur.rowcount > 0 and history and before:
+                self._record_history_locked(
+                    "delete", code,
+                    self._inventory_history_summary("delete", before, None, {}, code),
+                    before, None, {},
+                )
             return cur.rowcount > 0
 
     def clear_all(self) -> int:
         """Delete every product row + pending lookups (the database is kept).
 
-        Returns the number of entries removed.
+        Returns the number of entries removed. Also clears this database's
+        recent-edit history, since none of those rows remain to undo.
         """
         with self._lock:
             self.conn.execute("DELETE FROM pending_lookups")
             cur = self.conn.execute("DELETE FROM products")
+            self.conn.execute("DELETE FROM edit_history")
             self.conn.commit()
             return max(0, cur.rowcount)
 
     def update_fields(self, code: str, fields: dict,
-                      base_fields: dict | None = None) -> dict | None:
+                      base_fields: dict | None = None,
+                      history: bool = True) -> dict | None:
         """Update manually edited fields for one product row.
 
         ``base_fields`` is optional client-side concurrency metadata used by
@@ -1661,6 +1977,8 @@ class InventoryDB:
         with self._lock:
             if self.get(code) is None:
                 return None
+            before = self.get(code)
+            field_keys = [k for k in updates if k in EDITABLE_FIELDS]
             if updates:
                 updates["updated_at"] = self._now()
                 sets = ", ".join(f"{col} = ?" for col in updates)
@@ -1668,7 +1986,18 @@ class InventoryDB:
                     f"UPDATE products SET {sets} WHERE upc = ?",
                     [*updates.values(), code])
                 self.conn.commit()
-            return self.get(code)
+            after = self.get(code)
+            if history and before and after and field_keys:
+                changes = self._history_changes(before, after, field_keys)
+                if changes:
+                    kind = ("quantity" if all(f in INTEGER_FIELDS for f in changes)
+                            else "edit")
+                    self._record_history_locked(
+                        kind, code,
+                        self._inventory_history_summary(kind, before, after, changes, code),
+                        before, after, changes,
+                    )
+            return after
 
     # -- reads ------------------------------------------------------------
     def get(self, code: str) -> dict | None:

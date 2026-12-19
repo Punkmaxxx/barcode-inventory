@@ -2564,5 +2564,116 @@ class TestCloudAgent(CloudAgentTestCase):
             db.close()
 
 
+class TestUndoHistory(DbTestCase):
+    def setUp(self):
+        super().setUp()
+        self.db.history_user = "alice"
+        self.db.history_actor_name = "Alice"
+        self.upc = "036000291452"
+
+    def test_selective_undo_scan_edit_delete_and_conflict(self):
+        self.db.record_scan(self.upc, {"title": "Milk"}, [], 1)
+        self.db.update_fields(self.upc, {"title": "Whole Milk"})
+        self.db.set_quantity(self.upc, 4)
+        self.db.delete(self.upc)
+        edits = self.db.recent_edits(limit=4)
+        self.assertEqual([e["action"] for e in edits],
+                         ["delete", "quantity", "edit", "scan"])
+        # Undo the older title edit while newer quantity/delete exist: blocked
+        # because the row is currently deleted (undo newer deletion first).
+        title_edit = next(e for e in edits if e["action"] == "edit")
+        ok, _msg = self.db.undo_history_entry(title_edit["id"])
+        self.assertFalse(ok)
+        # Undo the deletion restores the full snapshot (title Whole Milk, qty 4).
+        delete_edit = edits[0]
+        ok, _msg = self.db.undo_history_entry(delete_edit["id"])
+        self.assertTrue(ok)
+        row = self.db.get(self.upc)
+        self.assertEqual((row["title"], row["quantity_on_hand"]), ("Whole Milk", 4))
+        # Now undo the title edit selectively while quantity edit remains newer
+        # but touches different fields.
+        title_edit = next(e for e in self.db.recent_edits(4) if e["action"] == "edit")
+        ok, _msg = self.db.undo_history_entry(title_edit["id"])
+        self.assertTrue(ok)
+        row = self.db.get(self.upc)
+        self.assertEqual((row["title"], row["quantity_on_hand"]), ("Milk", 4))
+        # Undo quantity edit, then the original scan removes the new product.
+        qty_edit = next(e for e in self.db.recent_edits(4) if e["action"] == "quantity")
+        self.assertTrue(self.db.undo_history_entry(qty_edit["id"])[0])
+        self.assertEqual(self.db.get(self.upc)["quantity_on_hand"], 1)
+        scan_edit = next(e for e in self.db.recent_edits(4) if e["action"] == "scan")
+        self.assertTrue(self.db.undo_history_entry(scan_edit["id"])[0])
+        self.assertIsNone(self.db.get(self.upc))
+        self.assertEqual(self.db.recent_edits(4), [])
+
+    def test_undo_blocks_same_field_after_newer_edit(self):
+        self.db.record_scan(self.upc, {"title": "Milk"}, [], 1)
+        self.db.record_scan(self.upc, {"title": "Milk"}, [], 1)
+        self.db.record_scan(self.upc, {"title": "Milk"}, [], 1)
+        edits = self.db.recent_edits(4)
+        older, newer = edits[1], edits[0]
+        ok, msg = self.db.undo_history_entry(older["id"])
+        self.assertFalse(ok)
+        self.assertIn("changed later", msg)
+        self.assertTrue(self.db.undo_history_entry(newer["id"])[0])
+        self.assertTrue(self.db.undo_history_entry(older["id"])[0])
+        self.assertEqual(self.db.get(self.upc)["quantity_on_hand"], 1)
+
+    def test_undo_is_per_user_and_lists_only_four_recent(self):
+        for _ in range(6):
+            self.db.record_scan(self.upc, {"title": "Milk"}, [], 1)
+        self.assertEqual(len(self.db.recent_edits(limit=4)), 4)
+        self.db.history_user = "bob"
+        self.db.history_actor_name = "Bob"
+        self.assertEqual(self.db.recent_edits(4), [])
+        self.db.update_fields(self.upc, {"title": "Bob Milk"})
+        bob_edit = self.db.recent_edits(4)[0]
+        self.db.history_user = "alice"
+        ok, _msg = self.db.undo_history_entry(bob_edit["id"])
+        self.assertFalse(ok)
+        self.assertTrue(self.db.get(self.upc)["title"] == "Bob Milk")
+
+    def test_synced_restore_queues_restore_op_and_restores_local_row(self):
+        import cloud_agent
+        import threading
+
+        class FakeAgent:
+            def __init__(self):
+                self.lock = threading.RLock()
+                self.calls = []
+            def enqueue_scan(self, *a, **k): self.calls.append(("scan", a))
+            def enqueue_edit(self, *a, **k): self.calls.append(("edit", a))
+            def enqueue_delete(self, *a, **k): self.calls.append(("delete", a))
+            def enqueue_restore(self, *a, **k):
+                self.calls.append(("restore", a))
+                return {}
+
+        fd, path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        agent = FakeAgent()
+        db = cloud_agent.SyncedInventoryDB(path, agent, "dairy", "Dairy")
+        try:
+            db.history_user = "alice"
+            db.history_actor_name = "Alice"
+            db.record_scan(self.upc, {"title": "Milk"}, [], 1)
+            db.delete(self.upc)
+            edits = db.recent_edits(4)
+            self.assertEqual(edits[0]["action"], "delete")
+            ok, msg = db.undo_history_entry(edits[0]["id"])
+            self.assertTrue(ok, msg)
+            self.assertEqual(db.get(self.upc)["title"], "Milk")
+            restores = [call for call in agent.calls if call[0] == "restore"]
+            self.assertEqual(len(restores), 1)
+            self.assertEqual(restores[0][1][0], "dairy")
+            self.assertEqual(restores[0][1][1], self.upc)
+        finally:
+            db.close()
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    os.remove(path + suffix)
+                except FileNotFoundError:
+                    pass
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

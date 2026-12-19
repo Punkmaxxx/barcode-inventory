@@ -21,10 +21,29 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
-- `python3 -m unittest test_inventory`: **111/111 tests pass** (and clean under
+- `python3 -m unittest test_inventory`: **115/115 tests pass** (and clean under
   `-W error::ResourceWarning` since 2026-12-18, after closing unclosed
   `HTTPError` response bodies in the provider 404 paths, `lookup_chain`'s
   exception handler, and `cloud_sync.py` HTTP errors).
+- **Per-user Undo changes… (2026-12-19)** — every database now has an
+  `edit_history` table (`username`, `actor`, action/target/summary, before/after
+  snapshots, changed-field map, timestamp; 20 rows kept per OS user, 4 shown
+  in the new **Undo changes…** button on the audit row). `record_scan`,
+  `update_fields`, `set_quantity`, and `delete` record only real user edits
+  (automatic lookup enrichment pulls and cloud sync pulls pass `history=False`
+  and never pollute history). Undoing a new-product scan removes it; undoing
+  an edit restores changed fields only when their current values still match
+  the recorded after-values; undoing a delete restores the full snapshot via
+  `restore_product()`. `SyncedInventoryDB.restore_product` queues an explicit
+  `restore` outbox op (`POST /api/inventory/products/:upc/restore?db=…`, which
+  supersedes pending ops for that UPC) so cloud tombstones are resurrected;
+  `CloudAgent` flush/pull/local-adoption writes use `history=False`. Copying a
+  database clears the copied history; Clear database clears history; Live
+  Mode shows a message that undo is a local-mode feature (web has its own).
+  GUI: `UndoHistoryDialog` (Treeview listing When + Change, selectable, status
+  line), Xvfb-verified fit (audit row 1012px wide, no overflow) and selective
+  undo. Tests: `TestUndoHistory` (build/undo/conflict/per-user/cloud restore)
+  plus `enqueue_restore` op test → **115/115**.
 - **Product fields + stock split + audit highlights + mobile (2026-12-19)** —
   products now use `vendor` (renamed from `manufacturer`), numeric `srp` and
   `cost` (shown in the main table), and `shelf_stock`/`back_stock` replacing

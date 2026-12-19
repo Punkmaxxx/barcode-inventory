@@ -111,7 +111,7 @@ def refresh_code(db: InventoryDB, code: str) -> None:
         return
     print(f"{code}  refreshing online info...")
     info, hits = lookup_and_report(code)
-    rec = db.record_scan(code, info, hits, 0)
+    rec = db.record_scan(code, info, hits, 0, history=False)
     status = "found" if info.get("lookup_status") == "found" else "still unknown"
     print(f"  {status}: {rec['title'] or '(no title)'}")
 

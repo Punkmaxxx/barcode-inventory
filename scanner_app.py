@@ -1523,14 +1523,150 @@ class LiveInventoryDB(InventoryDB):
         super().__init__(path)
         self.app = app
 
-    def update_fields(self, code, fields, base_fields=None):
+    def update_fields(self, code, fields, base_fields=None, history=True):
         return self.app._live_update_fields(code, fields, base_fields=base_fields)
 
-    def set_quantity(self, code, quantity):
+    def set_quantity(self, code, quantity, history=True):
         return self.app._live_set_quantity(code, quantity)
 
-    def delete(self, code):
+    def delete(self, code, history=True):
         return self.app._live_delete_product(code)
+
+
+class UndoHistoryDialog(tk.Toplevel):
+    """Modal query window listing the last four edits for this desktop user."""
+
+    def __init__(self, parent, db, on_undone=None):
+        super().__init__(parent)
+        self.db = db
+        self.on_undone = on_undone
+        self._by_iid: dict[str, int] = {}
+        self.title("Undo recent changes")
+        self.configure(bg=MAC["bg"])
+        self.transient(parent)
+        self.geometry("840x380")
+        self.minsize(640, 320)
+
+        wrap = tk.Frame(self, bg=MAC["bg"])
+        wrap.pack(fill="both", expand=True, padx=18, pady=16)
+
+        tk.Label(
+            wrap, text="Undo a recent database change",
+            font=MAC["font"] + (17, "bold"), fg=MAC["text"], bg=MAC["bg"],
+        ).pack(anchor="w")
+        actor = db.history_actor()
+        self.who_var = tk.StringVar(
+            value=f"Showing the last 4 edits by {actor} in this database. "
+                  "Select one change to undo."
+        )
+        tk.Label(wrap, textvariable=self.who_var, font=MAC["font"] + (11,),
+                 fg=MAC["secondary"], bg=MAC["bg"]).pack(anchor="w", pady=(3, 10))
+
+        table = tk.Frame(wrap, bg=MAC["bg"])
+        table.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(
+            table, columns=("when", "change"), show="headings",
+            height=6, selectmode="browse",
+        )
+        self.tree.heading("when", text="When", anchor="w")
+        self.tree.heading("change", text="Change", anchor="w")
+        self.tree.column("when", width=160, minwidth=120, stretch=False, anchor="w")
+        self.tree.column("change", width=600, minwidth=260, stretch=True, anchor="w")
+        yscroll = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=yscroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        yscroll.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+
+        self.status_var = tk.StringVar(value="")
+        self.status_label = tk.Label(
+            wrap, textvariable=self.status_var, font=MAC["font"] + (11,),
+            fg=MAC["secondary"], bg=MAC["bg"], justify="left", wraplength=760,
+        )
+        self.status_label.pack(anchor="w", pady=(8, 8))
+
+        buttons = tk.Frame(wrap, bg=MAC["bg"])
+        buttons.pack(fill="x")
+        self.undo_btn = tk.Button(
+            buttons, text="Undo selected change", command=self._undo_selected,
+            font=MAC["font"] + (11, "bold"), bg=MAC["accent"], fg="white",
+            relief="flat", borderwidth=0, padx=14, pady=5, cursor="hand2",
+            state="disabled",
+        )
+        self.undo_btn.pack(side="left")
+        self.undo_btn.bind("<Enter>", lambda e: self.undo_btn.configure(
+            bg=MAC["accent_hover"]) if str(self.undo_btn["state"]) != "disabled" else None)
+        self.undo_btn.bind("<Leave>", lambda e: self.undo_btn.configure(bg=MAC["accent"]))
+        tk.Button(
+            buttons, text="Close", command=self.destroy,
+            font=MAC["font"] + (11,), bg=MAC["card"], fg=MAC["text"],
+            relief="flat", borderwidth=0, padx=14, pady=5, cursor="hand2",
+        ).pack(side="right")
+
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.refresh()
+        self._focus_job = self.after(30, self._focus_dialog)
+
+    def destroy(self) -> None:
+        try:
+            self.after_cancel(self._focus_job)
+        except Exception:
+            pass
+        super().destroy()
+
+    def _focus_dialog(self) -> None:
+        try:
+            self.focus_force()
+            self.tree.focus_set()
+        except tk.TclError:
+            pass
+
+    def refresh(self) -> None:
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        self._by_iid.clear()
+        entries = self.db.recent_edits(limit=4)
+        if not entries:
+            self.status_var.set(
+                f"No recent edits by {self.db.history_actor()} in this database."
+            )
+            self.status_label.configure(fg=MAC["secondary"])
+            self.undo_btn.configure(state="disabled")
+            return
+        for entry in entries:
+            iid = f"h{entry['id']}"
+            when = str(entry.get("created_at") or "").replace("T", " ")[:19]
+            summary = entry.get("summary") or entry.get("action") or ""
+            self.tree.insert("", "end", iid=iid, values=(when, summary))
+            self._by_iid[iid] = int(entry["id"])
+        self.status_var.set(f"{len(entries)} recent edit(s). Select one and press Undo selected change.")
+        self.status_label.configure(fg=MAC["secondary"])
+        self.undo_btn.configure(state="disabled")
+
+    def _on_select(self, _event=None) -> None:
+        selection = self.tree.selection()
+        self.undo_btn.configure(state="normal" if selection else "disabled")
+
+    def _undo_selected(self) -> None:
+        selection = self.tree.selection()
+        if not selection:
+            return
+        history_id = self._by_iid.get(selection[0])
+        if history_id is None:
+            return
+        self.undo_btn.configure(state="disabled")
+        ok, message = self.db.undo_history_entry(history_id)
+        self.status_var.set(message)
+        self.status_label.configure(fg=(MAC["green"] if ok else MAC["red"]))
+        if self.on_undone is not None:
+            try:
+                self.on_undone(ok, message)
+            except Exception:
+                pass
+        if ok:
+            self.refresh()
+            self.status_var.set(message)
+            self.status_label.configure(fg=MAC["green"])
 
 
 # ── Main app ─────────────────────────────────────────────────────────
@@ -1751,6 +1887,13 @@ class ScannerApp:
         self.anomalies_btn.pack(side="left", padx=(0, 4))
         self.anomalies_btn.bind("<Enter>", lambda e: self.anomalies_btn.configure(bg=MAC["separator"]))
         self.anomalies_btn.bind("<Leave>", lambda e: self.anomalies_btn.configure(bg=MAC["card"]))
+        self.undo_btn = tk.Button(
+            self.audit_row, text="Undo changes…", command=self._show_undo_history,
+            font=MAC["font"] + (11,), bg=MAC["card"], fg=MAC["text"],
+            relief="flat", borderwidth=0, padx=10, pady=2, cursor="hand2")
+        self.undo_btn.pack(side="left", padx=(0, 4))
+        self.undo_btn.bind("<Enter>", lambda e: self.undo_btn.configure(bg=MAC["separator"]))
+        self.undo_btn.bind("<Leave>", lambda e: self.undo_btn.configure(bg=MAC["card"]))
         tk.Label(self.audit_row,
                  text="Audit catalog: green = new, orange = unscanned · Anomalies lists both",
                  font=MAC["font"] + (10,), fg=MAC["tertiary"],
@@ -3687,7 +3830,7 @@ class ScannerApp:
                 db.dequeue_lookup(code)
                 return None, label
             if info.get("lookup_status") == "found":
-                rec = db.record_scan(code, info, hits, 0)
+                rec = db.record_scan(code, info, hits, 0, history=False)
             else:
                 rec = row
             db.dequeue_lookup(code)
@@ -3903,6 +4046,20 @@ class ScannerApp:
 
     def _refresh_code_async(self, code: str) -> None:
         self._queue_refresh(code)
+
+    def _show_undo_history(self) -> None:
+        if self.live_mode:
+            self._log("Undo changes is unavailable in Live Mode — switch to Local mode to undo local edits.")
+            return
+        dialog = UndoHistoryDialog(self.root, self.db,
+                                   on_undone=self._after_undo_history)
+        self.root.wait_window(dialog)
+
+    def _after_undo_history(self, ok: bool, message: str) -> None:
+        self._log(message)
+        if ok:
+            self.refresh_list()
+            self._update_queue_status()
 
 
 def main() -> None:
