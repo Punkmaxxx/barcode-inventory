@@ -38,8 +38,9 @@ from pathlib import Path
 
 import cloud_sync
 from inventory_db import (
-    ALL_FIELDS, EDITABLE_FIELDS, INTEGER_FIELDS, PRICE_FIELDS, TEXT_FIELDS,
-    CategoryRegistry, DatabaseRegistry, InventoryDB, display_label, slugify,
+    ALL_FIELDS, EDITABLE_FIELDS, FLAG_FIELDS, INTEGER_FIELDS, PRICE_FIELDS,
+    TEXT_FIELDS, CategoryRegistry, DatabaseRegistry, InventoryDB,
+    coerce_flag_safe, display_label, slugify,
 )
 
 DEFAULT_PULL_INTERVAL = 30.0
@@ -70,6 +71,8 @@ def editable_payload(fields: dict) -> dict:
                     out[key] = float(value)
                 except (TypeError, ValueError):
                     continue
+        elif key in FLAG_FIELDS:
+            out[key] = coerce_flag_safe(value, key)
         elif key in INTEGER_FIELDS:
             try:
                 out[key] = max(0, int(value or 0))
@@ -90,6 +93,8 @@ def _field_equal(name: str, a, b) -> bool:
             except (TypeError, ValueError):
                 return None
         return norm(a) == norm(b)
+    if name in FLAG_FIELDS:
+        return coerce_flag_safe(a, name) == coerce_flag_safe(b, name)
     if name in INTEGER_FIELDS:
         try:
             return int(a or 0) == int(b or 0)
@@ -910,6 +915,12 @@ class CloudAgent:
                                 ]
                                 if info or sources:
                                     db.record_scan(upc, info, sources, 0, history=False)
+                            if not pending_edit \
+                                    and "discontinued" in product:
+                                db.update_fields(upc, {
+                                    "discontinued": coerce_flag_safe(
+                                        product.get("discontinued")),
+                                }, history=False)
                             if not pending_edit \
                                     and product.get("quantity_on_hand") is not None:
                                 try:

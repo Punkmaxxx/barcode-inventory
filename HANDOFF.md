@@ -21,10 +21,23 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
-- `python3 -m unittest test_inventory`: **115/115 tests pass** (and clean under
+- `python3 -m unittest test_inventory`: **121/121 tests pass** (and clean under
   `-W error::ResourceWarning` since 2026-12-18, after closing unclosed
   `HTTPError` response bodies in the provider 404 paths, `lookup_chain`'s
   exception handler, and `cloud_sync.py` HTTP errors).
+- **Field feedback fixes (2026-12-19)** — desktop Barcode Inventory now has
+  explicit extended multi-select with **⌫ Delete** removing every selected row
+  in one action (confirmation shows the count; recent deletions remain
+  individually undoable); `discontinued` (INTEGER 0/1) is added to
+  `products`/`ALL_FIELDS`/`EDITABLE_FIELDS` with in-place migration for
+  existing databases, `update_fields` validation (`yes/no/0/1`), history/undo
+  (`Discontinued no → yes`), cloud sync outbox/import/export and `Sync Data`,
+  a quick checkbox above the table for selected row(s), a details-window
+  checkbox + badge, and a `DISCONTINUED ·` prefix in the Product column. Tests:
+  `TestBulkDelete`, discontinued DB/migration/undo/cloud-sync tests →
+  **121/121**. The web `/inventory/` app has the matching Discontinued flag
+  (D1 migration `0011_discontinued.sql`), and the shared mobile camera overlay
+  got its inline-video stacking fix for phones (see spoilage-tracker docs).
 - **Per-user Undo changes… (2026-12-19)** — every database now has an
   `edit_history` table (`username`, `actor`, action/target/summary, before/after
   snapshots, changed-field map, timestamp; 20 rows kept per OS user, 4 shown
@@ -401,8 +414,8 @@
   `DetailPopover` as an editable form: every editable column of the products
   table (`inventory_db.EDITABLE_FIELDS` — title, brand, vendor, description,
   category, gpc_category, size, image_url, srp, cost, shelf_stock, back_stock,
-  allergens, ingredients, nutriments, quantity_on_hand) is a prefilled text
-  entry / text area. **Save changes** validates (SRP/Cost numeric-or-blank,
+  discontinued, allergens, ingredients, nutriments, quantity_on_hand) is a
+  prefilled text entry / text area (the discontinued flag is a checkbox). **Save changes** validates (SRP/Cost numeric-or-blank,
   shelf/back/quantity whole >= 0, nutriments valid JSON or blank) and calls
   `InventoryDB.update_fields(upc, fields)` via the
   app's `_save_product`, which logs the changed fields and refreshes the

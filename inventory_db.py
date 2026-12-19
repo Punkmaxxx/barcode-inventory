@@ -931,6 +931,7 @@ CREATE TABLE IF NOT EXISTS products (
     cost             REAL,                        -- unit cost
     shelf_stock      INTEGER DEFAULT 0,           -- units on shelf
     back_stock       INTEGER DEFAULT 0,           -- units in back stock
+    discontinued     INTEGER NOT NULL DEFAULT 0,  -- kept for reference, no longer carried
     allergens        TEXT DEFAULT '',
     ingredients      TEXT DEFAULT '',
     nutriments       TEXT DEFAULT '',
@@ -1000,7 +1001,30 @@ TEXT_FIELDS = ("title", "brand", "vendor", "description", "category",
                "ingredients", "nutriments")
 PRICE_FIELDS = ("srp", "cost")
 INTEGER_FIELDS = ("shelf_stock", "back_stock", "quantity_on_hand")
+FLAG_FIELDS = ("discontinued",)
 MAX_QUANTITY = 100_000_000
+
+
+def coerce_flag(value, field: str = "discontinued") -> int:
+    """Normalize a yes/no product flag (checkbox, 0/1, true/false) to 0 or 1."""
+    if isinstance(value, bool):
+        return 1 if value else 0
+    if isinstance(value, (int, float)):
+        return 1 if int(value) != 0 else 0
+    text = str(value if value is not None else "").strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return 1
+    if text in ("", "0", "false", "no", "off"):
+        return 0
+    label = "Discontinued" if field == "discontinued" else field
+    raise ValueError(f"{label} must be yes or no")
+
+
+def coerce_flag_safe(value, field: str = "discontinued") -> int:
+    try:
+        return coerce_flag(value, field)
+    except ValueError:
+        return 0
 
 
 def csv_safe(value):
@@ -1010,11 +1034,11 @@ def csv_safe(value):
         return "'" + value
     return value
 ALL_FIELDS = ("upc", *TEXT_FIELDS, *PRICE_FIELDS, *INTEGER_FIELDS,
-              "lookup_status", "lookup_sources", "last_scanned_at",
+              *FLAG_FIELDS, "lookup_status", "lookup_sources", "last_scanned_at",
               "created_at", "updated_at")
 
 # Columns a user may edit by hand from the product-details dialog.
-EDITABLE_FIELDS = (*TEXT_FIELDS, *PRICE_FIELDS, *INTEGER_FIELDS)
+EDITABLE_FIELDS = (*TEXT_FIELDS, *PRICE_FIELDS, *INTEGER_FIELDS, *FLAG_FIELDS)
 
 
 # --------------------------------------------------------------------------
@@ -1348,6 +1372,11 @@ class InventoryDB:
                     return int(v or 0)
                 except (TypeError, ValueError):
                     return 0
+            if field in FLAG_FIELDS:
+                try:
+                    return coerce_flag(v, field)
+                except ValueError:
+                    return 0
             return "" if v is None else str(v)
         return norm(a) == norm(b)
 
@@ -1361,7 +1390,7 @@ class InventoryDB:
             "ingredients": "Ingredients", "nutriments": "Nutrition",
             "srp": "SRP", "cost": "Cost",
             "quantity_on_hand": "Quantity", "shelf_stock": "Shelf stock",
-            "back_stock": "Back stock",
+            "back_stock": "Back stock", "discontinued": "Discontinued",
         }.get(field, field)
 
     @staticmethod
@@ -1398,9 +1427,16 @@ class InventoryDB:
         title = ((after or {}).get("title") or (before or {}).get("title") or upc)
         bits = []
         for field, change in list((changes or {}).items())[:4]:
+            if field in FLAG_FIELDS:
+                def flag_text(v):
+                    return "yes" if coerce_flag_safe(v, field) else "no"
+                before_text = flag_text(change.get("before"))
+                after_text = flag_text(change.get("after"))
+            else:
+                before_text = self._history_value_text(change.get("before"))
+                after_text = self._history_value_text(change.get("after"))
             bits.append(f"{self._history_label(field)} "
-                        f"{self._history_value_text(change.get('before'))} → "
-                        f"{self._history_value_text(change.get('after'))}")
+                        f"{before_text} → {after_text}")
         if before is None:
             qty = (after or {}).get("quantity_on_hand", 0)
             return f"Added product {title} (UPC {upc}) · qty {qty}"
@@ -1464,7 +1500,7 @@ class InventoryDB:
                     return False, (f"Cannot undo this addition: product {target} is no longer "
                                    "in the database. Undo the newer deletion first.")
                 after_row = after or {}
-                for field in INTEGER_FIELDS:
+                for field in (*INTEGER_FIELDS, *FLAG_FIELDS):
                     if field not in after_row:
                         continue
                     if not self._history_values_equal(field, current.get(field), after_row.get(field)):
@@ -1584,6 +1620,11 @@ class InventoryDB:
                 self.conn.execute(
                     f"ALTER TABLE products ADD COLUMN {col} {ddl}")
                 cols.add(col)
+        if "discontinued" not in cols:
+            self.conn.execute(
+                "ALTER TABLE products ADD COLUMN discontinued "
+                "INTEGER NOT NULL DEFAULT 0")
+            cols.add("discontinued")
         if legacy and ("srp" in cols):
             if "highest_price" in cols and "lowest_price" in cols:
                 self.conn.execute(
@@ -1801,6 +1842,8 @@ class InventoryDB:
                             vals.append(max(0, int(v or 0)))
                         except (TypeError, ValueError):
                             vals.append(0)
+                elif field in FLAG_FIELDS:
+                    vals.append(coerce_flag_safe(v, field))
                 elif field == "lookup_status":
                     vals.append("found" if v == "found" else "not_found")
                 else:
@@ -1951,6 +1994,11 @@ class InventoryDB:
                         raise ValueError(
                             f"{'SRP' if key == 'srp' else 'Cost'} cannot be negative")
                     updates[key] = price
+            elif key in FLAG_FIELDS:
+                try:
+                    updates[key] = coerce_flag(value, key)
+                except ValueError as exc:
+                    raise ValueError(str(exc))
             elif key in INTEGER_FIELDS:
                 raw = str(value if value is not None else "").strip()
                 if raw == "" and key in ("shelf_stock", "back_stock"):

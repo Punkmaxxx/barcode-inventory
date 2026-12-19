@@ -41,10 +41,11 @@ import tkinter.font as tkfont
 
 from inventory_db import (ALL_FIELDS, DEFAULT_CATEGORIES,
                           DEFAULT_DATABASE_LABEL, DatabaseRegistry,
-                          CategoryRegistry, INTEGER_FIELDS, MAX_QUANTITY, PRICE_FIELDS,
-                          TEXT_FIELDS, InventoryDB, csv_safe, display_label,
-                          gs1_verified_url, is_valid_gtin, lookup_chain,
-                          normalize_code, slugify)
+                          CategoryRegistry, FLAG_FIELDS, INTEGER_FIELDS,
+                          MAX_QUANTITY, PRICE_FIELDS, TEXT_FIELDS,
+                          InventoryDB, coerce_flag_safe, csv_safe,
+                          display_label, gs1_verified_url, is_valid_gtin,
+                          lookup_chain, normalize_code, slugify)
 
 try:  # pillow is optional - details window still shows the image URL
     from PIL import Image, ImageTk
@@ -225,6 +226,7 @@ class DetailPopover(tk.Toplevel):
 
     PRICE_FIELDS = ("srp", "cost")
     INTEGER_FIELDS = ("shelf_stock", "back_stock", "quantity_on_hand")
+    FLAG_FIELDS = ("discontinued",)
 
     def __init__(self, parent, row: dict, on_refresh=None, on_save=None,
                  categories=None):
@@ -251,6 +253,11 @@ class DetailPopover(tk.Toplevel):
         self.badge_label = tk.Label(meta, text="", font=MAC["font"] + (10,),
                                     bg=MAC["card"])
         self.badge_label.pack(side="left", padx=(12, 0))
+        self.discontinued_badge = tk.Label(
+            meta, text="⛔ Discontinued", font=MAC["font"] + (10, "bold"),
+            fg=MAC["orange"], bg=MAC["card"])
+        if coerce_flag_safe(row.get("discontinued")):
+            self.discontinued_badge.pack(side="left", padx=(10, 0))
         self.status_label = tk.Label(meta, text="",
                                      font=MAC["font"] + (10, "bold"),
                                      fg=MAC["green"], bg=MAC["card"])
@@ -359,6 +366,18 @@ class DetailPopover(tk.Toplevel):
         add_pair(("SRP", "srp"), ("Cost", "cost"))
         add_pair(("Shelf stock", "shelf_stock"), ("Back stock", "back_stock"))
         add_pair(("Quantity on hand", "quantity_on_hand"), None)
+        self.discontinued_var = tk.BooleanVar(
+            value=bool(coerce_flag_safe(row.get("discontinued"))))
+        self.discontinued_check = tk.Checkbutton(
+            form,
+            text="Discontinued / no longer available (keep in database for reference)",
+            variable=self.discontinued_var, command=clear_status,
+            font=MAC["font"] + (11,), fg=MAC["text"], bg=MAC["card"],
+            activebackground=MAC["card"], activeforeground=MAC["text"],
+            selectcolor="white", anchor="w", cursor="hand2")
+        self.discontinued_check.grid(
+            row=grid_row, column=0, columnspan=4, sticky="w", pady=(2, 2))
+        grid_row += 1
         self.stock_warning_var = tk.StringVar(value="")
         self.stock_warning_label = tk.Label(
             form, textvariable=self.stock_warning_var,
@@ -495,6 +514,11 @@ class DetailPopover(tk.Toplevel):
         else:
             self.badge_label.configure(text="? Not found online",
                                        fg=MAC["orange"])
+        if coerce_flag_safe(r.get("discontinued")):
+            if not self.discontinued_badge.winfo_manager():
+                self.discontinued_badge.pack(side="left", padx=(10, 0))
+        else:
+            self.discontinued_badge.pack_forget()
 
     def _collect_fields(self) -> tuple[dict | None, str]:
         """Read the form widgets into a fields dict: (fields, error)."""
@@ -536,10 +560,13 @@ class DetailPopover(tk.Toplevel):
                 return None, "Nutrition must be valid JSON, or left blank."
         else:
             fields["nutriments"] = ""
+        fields["discontinued"] = 1 if self.discontinued_var.get() else 0
         return fields, ""
 
     @classmethod
     def _values_differ(cls, key: str, first, second) -> bool:
+        if key in cls.FLAG_FIELDS:
+            return bool(coerce_flag_safe(first, key)) != bool(coerce_flag_safe(second, key))
         if key in cls.PRICE_FIELDS:
             def norm(v):
                 if v is None or str(v).strip() == "":
@@ -1974,6 +2001,15 @@ class ScannerApp:
                  text="(choose a row, then pick a category — saves immediately)",
                  font=MAC["font"] + (10,), fg=MAC["tertiary"],
                  bg=MAC["bg"]).pack(side="left")
+        self.discontinued_var = tk.BooleanVar(value=False)
+        self.discontinued_check = tk.Checkbutton(
+            cat_row, text="Discontinued / no longer available",
+            variable=self.discontinued_var,
+            command=self._toggle_discontinued_selected,
+            font=MAC["font"] + (11,), fg=MAC["text"], bg=MAC["bg"],
+            activebackground=MAC["bg"], activeforeground=MAC["text"],
+            selectcolor=MAC["card"], state="disabled", cursor="hand2")
+        self.discontinued_check.pack(side="right")
 
         # ── Product table ──
         table_frame = tk.Frame(root, bg=MAC["bg"])
@@ -1985,7 +2021,8 @@ class ScannerApp:
                     "Cost", "Qty", "Lookup")
         widths = (112, 195, 88, 112, 58, 58, 58, 44, 78)
         self.tree = ttk.Treeview(table_frame, columns=cols,
-                                 show="headings", height=14, style="Treeview")
+                                 show="headings", height=14, style="Treeview",
+                                 selectmode="extended")
         self._col_headings = dict(zip(cols, headings))
         for col, head, w in zip(cols, headings, widths):
             self.tree.heading(col, text=head,
@@ -2184,8 +2221,11 @@ class ScannerApp:
                     tag = "audit-new"
                 elif scanned and r["upc"] not in scanned:
                     tag = "audit-missing"
+            title = r["title"] or "(unknown)"
+            if coerce_flag_safe(r.get("discontinued")):
+                title = "DISCONTINUED · " + title
             self.tree.insert("", "end", iid=r["upc"], tags=(tag,), values=(
-                r["upc"], r["title"] or "(unknown)", r["brand"],
+                r["upc"], title, r["brand"],
                 r["category"], r["size"], fmt_price(r.get("srp")),
                 fmt_price(r.get("cost")), r["quantity_on_hand"],
                 "✓ found" if r["lookup_status"] == "found" else "? unknown"))
@@ -2249,7 +2289,66 @@ class ScannerApp:
                 pass
             self._cat_editor_var = None
 
+    def _sync_discontinued_control(self) -> None:
+        """Reflect the selected row(s) discontinued flag in the quick checkbox."""
+        check = getattr(self, "discontinued_check", None)
+        var = getattr(self, "discontinued_var", None)
+        if check is None or var is None:
+            return
+        codes = self._selected_codes()
+        if not codes:
+            var.set(False)
+            check.configure(state="disabled",
+                            text="Discontinued / no longer available")
+            return
+        rows = [self.db.get(code) for code in codes]
+        flags = [bool(coerce_flag_safe(r.get("discontinued"))) for r in rows if r]
+        check.configure(
+            state="normal",
+            text=("Discontinued / no longer available" if len(codes) == 1
+                  else f"Discontinued / no longer available ({len(codes)} selected)"))
+        var.set(bool(flags) and all(flags))
+
+    def _toggle_discontinued_selected(self) -> None:
+        """Mark selected product(s) discontinued or active again; rows are kept."""
+        codes = self._selected_codes()
+        if not codes:
+            self._log("Select at least one product row first.")
+            self._sync_discontinued_control()
+            return
+        value = 1 if self.discontinued_var.get() else 0
+        changed = 0
+        for code in codes:
+            row = self.db.get(code)
+            if not row:
+                continue
+            if coerce_flag_safe(row.get("discontinued")) == value:
+                continue
+            try:
+                self.db.update_fields(code, {"discontinued": value})
+                changed += 1
+            except Exception as exc:
+                self._log(f"{code}: discontinued update failed: {exc}")
+        if changed:
+            noun = "product" if changed == 1 else "products"
+            if value:
+                self._log(f"Marked {changed} {noun} discontinued "
+                          f"(kept in database).")
+            else:
+                self._log(f"Marked {changed} {noun} active again.")
+        elif len(codes) == 1:
+            state = "discontinued" if value else "active"
+            self._log(f"{codes[0]}: already {state}.")
+        self.refresh_list(prefer_code=codes[0])
+        if len(codes) > 1:
+            still = [code for code in codes if self.tree.exists(code)]
+            if still:
+                self.tree.selection_set(still)
+                self.tree.focus(codes[0])
+                self._on_tree_selection()
+
     def _on_tree_selection(self, event=None) -> None:
+        self._sync_discontinued_control()
         code = self._selected_code()
         if not code:
             self.table_cat_var.set("")
@@ -3896,17 +3995,44 @@ class ScannerApp:
         self.refresh_list(prefer_code=code)
 
     def _delete_selected(self) -> None:
-        code = self._selected_code()
-        if not code:
+        codes = self._selected_codes()
+        if not codes:
             self._log("Select a product row first.")
             return
-        if messagebox.askyesno("Delete product",
-                               f"Delete {code} from the inventory database?"):
-            self._cancel_pending_code(self._current_slug(), code)
-            self.db.delete(code)
-            self._log(f"{code}: deleted")
-            self.refresh_list()
-            self._update_queue_status()
+        if len(codes) == 1:
+            title = "Delete product"
+            prompt = f"Delete {codes[0]} from the inventory database?"
+        else:
+            title = "Delete products"
+            preview = ", ".join(codes[:6]) + (" …" if len(codes) > 6 else "")
+            prompt = (f"Delete {len(codes)} selected products from "
+                      f"'{self.label}'?\n\n{preview}\n\n"
+                      "Recent deletions can still be restored from Undo changes.")
+        if not messagebox.askyesno(title, prompt):
+            return
+        slug = self._current_slug()
+        deleted = 0
+        failures: list[tuple[str, str]] = []
+        for code in codes:
+            self._cancel_pending_code(slug, code)
+            try:
+                ok = self.db.delete(code)
+            except Exception as exc:
+                failures.append((code, str(exc)))
+                continue
+            if ok:
+                deleted += 1
+                self._log(f"{code}: deleted")
+            else:
+                failures.append((code, "not found"))
+        if len(codes) > 1 and deleted:
+            self._log(f"Deleted {deleted} of {len(codes)} selected "
+                      f"products from {self.label}.")
+        if failures:
+            detail = ", ".join(f"{code} ({reason})" for code, reason in failures[:6])
+            self._log(f"Delete failed for {len(failures)} product(s): {detail}")
+        self.refresh_list()
+        self._update_queue_status()
 
     def _queue_live_relookup(self, code: str) -> bool:
         """Queue one live-mode re-lookup on the existing live worker."""

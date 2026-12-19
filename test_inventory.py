@@ -154,6 +154,26 @@ class TestInventoryDB(DbTestCase):
         self.assertIsNone(self.db.get("012000161155"))
         self.assertFalse(self.db.delete("012000161155"))
 
+    def test_discontinued_flag_keeps_row_and_validates(self):
+        self.db.record_scan("012000161155", dict(self.SAMPLE), ["upcitemdb"], 2)
+        self.assertEqual(self.db.get("012000161155")["discontinued"], 0)
+        rec = self.db.update_fields("012000161155", {"discontinued": 1})
+        self.assertEqual(rec["discontinued"], 1)
+        self.assertEqual(rec["quantity_on_hand"], 2)
+        self.assertIsNotNone(self.db.get("012000161155"))
+        self.assertEqual(self.db.search("")[0]["discontinued"], 1)
+        rec = self.db.update_fields("012000161155", {"discontinued": "false"})
+        self.assertEqual(rec["discontinued"], 0)
+        rec = self.db.update_fields("012000161155", {"discontinued": True})
+        self.assertEqual(rec["discontinued"], 1)
+        with self.assertRaises(ValueError):
+            self.db.update_fields("012000161155", {"discontinued": "maybe"})
+        restored = self.db.import_product(
+            {"upc": "012000161155", "discontinued": 1, "quantity_on_hand": 2,
+             "shelf_stock": 2, "back_stock": 0}, overwrite=True)
+        self.assertEqual(restored, "updated")
+        self.assertEqual(self.db.get("012000161155")["discontinued"], 1)
+
     def test_clear_all_removes_entries_but_keeps_database(self):
         self.db.record_scan("012000161155", dict(self.SAMPLE), ["upcitemdb"], 2)
         self.db.record_scan("036000291452", {"lookup_status": "found"}, [], 1)
@@ -275,12 +295,14 @@ class TestInventoryDB(DbTestCase):
                 self.assertEqual(row["shelf_stock"], 9)
                 self.assertEqual(row["back_stock"], 0)
                 self.assertEqual(row["quantity_on_hand"], 9)
+                self.assertEqual(row["discontinued"], 0)
                 for gone in ("manufacturer", "model", "color", "currency",
                              "lowest_price", "highest_price", "serving_size"):
                     self.assertNotIn(gone, row)
                 cols = {r["name"] for r in db.conn.execute(
                     "PRAGMA table_info(products)")}
                 self.assertNotIn("manufacturer", cols)
+                self.assertIn("discontinued", cols)
                 self.assertFalse({"model", "color", "currency", "lowest_price",
                                   "highest_price", "serving_size"} & cols)
                 backup = Path(tmp.name) / "backups" / "legacy-pre-fields.db"
@@ -1089,6 +1111,60 @@ class TestBulkRelookup(unittest.TestCase):
         self.assertEqual(app._live_relookup_codes, {"a", "b", "c"})
 
 
+class TestBulkDelete(unittest.TestCase):
+    class _FakeDb:
+        def __init__(self, codes):
+            self.codes = set(codes)
+            self.deleted = []
+        def delete(self, code):
+            self.deleted.append(code)
+            if code not in self.codes:
+                return False
+            self.codes.remove(code)
+            return True
+
+    def _app(self, children, selected):
+        app = ScannerApp.__new__(ScannerApp)
+        app.tree = _FakeSelectionTree(children, selected)  # type: ignore[assignment]
+        app.label = "Dairy"
+        app.live_mode = False
+        app.db = self._FakeDb(children)
+        app._current_slug = lambda: "dairy"
+        app._cancelled = []
+        app._cancel_pending_code = lambda slug, code: app._cancelled.append((slug, code))
+        app.logs = []
+        app._log = app.logs.append
+        app._update_queue_status = lambda: None
+        app.refreshed = 0
+        app.refresh_list = lambda prefer_code=None: setattr(app, "refreshed", app.refreshed + 1)
+        return app
+
+    def test_delete_selected_removes_all_multi_selected_rows_in_order(self):
+        app = self._app(["a", "b", "c", "d"], ("d", "b", "a"))
+        with mock.patch("scanner_app.messagebox.askyesno", return_value=True) as ask:
+            app._delete_selected()
+        self.assertEqual(app.db.deleted, ["a", "b", "d"])
+        self.assertEqual(app._cancelled, [("dairy", "a"), ("dairy", "b"), ("dairy", "d")])
+        self.assertIn("3 selected products", ask.call_args.args[1])
+        self.assertIn("Deleted 3 of 3 selected products from Dairy.", app.logs)
+        self.assertEqual(app.refreshed, 1)
+
+    def test_delete_selected_cancel_leaves_rows(self):
+        app = self._app(["a", "b"], ("a", "b"))
+        with mock.patch("scanner_app.messagebox.askyesno", return_value=False):
+            app._delete_selected()
+        self.assertEqual(app.db.deleted, [])
+        self.assertEqual(app.refreshed, 0)
+
+    def test_delete_selected_single_uses_single_delete_prompt(self):
+        app = self._app(["a", "b"], ("b",))
+        with mock.patch("scanner_app.messagebox.askyesno", return_value=True) as ask:
+            app._delete_selected()
+        self.assertEqual(app.db.deleted, ["b"])
+        self.assertEqual(ask.call_args.args[0], "Delete product")
+        self.assertEqual(app.logs, ["b: deleted"])
+
+
 class TestUnitConversion(unittest.TestCase):
     """Imported weights/measures are converted metric -> English units."""
 
@@ -1675,7 +1751,8 @@ class FakeCloud:
         row = {field: "" for field in cloud_agent.TEXT_FIELDS}
         row.update({
             "db_slug": slug, "upc": upc, "srp": None, "cost": None,
-            "shelf_stock": 0, "back_stock": 0, "lookup_status": "not_found",
+            "shelf_stock": 0, "back_stock": 0, "discontinued": 0,
+            "lookup_status": "not_found",
             "lookup_sources": "", "quantity_on_hand": 0,
             "last_scanned_at": "", "created_at": self._now(),
             "updated_at": self._now(), "rev": 0, "deleted": 0,
@@ -1830,11 +1907,16 @@ class FakeCloud:
             row = self._blank_row(slug, upc)
             for field in cloud_agent.ALL_FIELDS:
                 if field in ("upc", *cloud_agent.PRICE_FIELDS,
-                             *cloud_agent.INTEGER_FIELDS, "lookup_status"):
+                             *cloud_agent.INTEGER_FIELDS, *cloud_agent.FLAG_FIELDS,
+                             "lookup_status"):
                     continue
                 val = p.get(field)
                 if val is not None:
                     row[field] = str(val)
+            for field in cloud_agent.FLAG_FIELDS:
+                val = p.get(field)
+                if val is not None:
+                    row[field] = inventory_db.coerce_flag_safe(val, field)
             for field in cloud_agent.PRICE_FIELDS:
                 val = p.get(field)
                 if val is not None and val != "":
@@ -1988,6 +2070,8 @@ class FakeCloud:
             val = payload[field]
             if field in cloud_agent.PRICE_FIELDS:
                 row[field] = None if val in (None, "") else float(val)
+            elif field in cloud_agent.FLAG_FIELDS:
+                row[field] = inventory_db.coerce_flag_safe(val, field)
             elif field in cloud_agent.INTEGER_FIELDS:
                 row[field] = max(0, int(val or 0))
             else:
@@ -2191,6 +2275,32 @@ class TestCloudAgent(CloudAgentTestCase):
                 self.cloud.products[f"{slug}:111111111111"]["deleted"]), 1)
             self.assertIsNone(wrapped.get("111111111111"))
             self.assertEqual(agent.pending_ops(), [])
+        finally:
+            wrapped.close()
+
+    def test_discontinued_flag_syncs_to_cloud_and_back(self):
+        slug = "chips"
+        self.cloud.add_database(slug, "Chips", 0)
+        local_a = self.seed_local("Chips", "111111111111", qty=3,
+                                  title="Linked Chips")
+        cloud_a = self.cloud.seed_from_local(slug, local_a)
+        agent = self.agent()
+        self.assertTrue(agent.tick()["ok"])
+        wrapped = cloud_agent.SyncedInventoryDB(
+            str(cloud_sync.local_db_path(self.registry, slug)), agent,
+            slug, "Chips")
+        try:
+            wrapped.update_fields("111111111111", {"discontinued": 1})
+            self.assertEqual(wrapped.get("111111111111")["discontinued"], 1)
+            self.assertTrue(agent.tick()["ok"])
+            self.assertEqual(cloud_a["discontinued"], 1)
+            self.assertEqual(agent.pending_ops(), [])
+            # Remote uncheck refreshes local tracked row.
+            cloud_a["discontinued"] = 0
+            cloud_a["rev"] = self.cloud._next_rev()
+            cloud_a["updated_by"] = "Other Employee"
+            self.assertTrue(agent.tick()["ok"])
+            self.assertEqual(wrapped.get("111111111111")["discontinued"], 0)
         finally:
             wrapped.close()
 
@@ -2605,6 +2715,19 @@ class TestUndoHistory(DbTestCase):
         self.assertTrue(self.db.undo_history_entry(scan_edit["id"])[0])
         self.assertIsNone(self.db.get(self.upc))
         self.assertEqual(self.db.recent_edits(4), [])
+
+    def test_undo_discontinued_flag_edit_keeps_product_in_database(self):
+        self.db.record_scan(self.upc, {"title": "Milk"}, [], 1)
+        self.db.update_fields(self.upc, {"discontinued": 1})
+        edit = self.db.recent_edits(4)[0]
+        self.assertEqual(edit["action"], "edit")
+        self.assertIn("Discontinued no → yes", edit["summary"])
+        ok, msg = self.db.undo_history_entry(edit["id"])
+        self.assertTrue(ok, msg)
+        row = self.db.get(self.upc)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["discontinued"], 0)
+        self.assertEqual(row["title"], "Milk")
 
     def test_undo_blocks_same_field_after_newer_edit(self):
         self.db.record_scan(self.upc, {"title": "Milk"}, [], 1)

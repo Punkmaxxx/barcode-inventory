@@ -12,7 +12,8 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
 - **HID barcode scanner support** on Linux desktop with a Tkinter GUI and CLI.
 - **Product lookup** from Open Food Facts, UPCitemdb, OpenGtinDB and Open Library; unknown items are saved and queued for re-lookup.
 - **Labeled SQLite databases** — one per aisle/section, with a persistent per-database FIFO lookup queue.
-- **Current product fields** — Vendor, SRP, Cost, Shelf stock and Back stock on the main table and edit form (legacy fields auto-migrate with a backup).
+- **Current product fields** — Vendor, SRP, Cost, Shelf stock, Back stock and a **Discontinued / no longer available** flag on the edit form and main table (kept in the database for reference; legacy fields auto-migrate with a backup).
+- **Multi-select delete** — select rows with Ctrl/Shift and **⌫ Delete** removes all selected products in one action (confirmation shows the count; recent deletions remain individually undoable).
 - **Undo changes… (per-user recent edits)** — opens a query window listing
   the last 4 edits by the current desktop user in the current database
   (`edit_history` table in each SQLite file; keyed by OS login unless
@@ -50,7 +51,15 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
   fields are removed). Opening a pre-change database automatically backs it
   up to `backups/<name>-pre-fields.db` and migrates `manufacturer`→`vendor`,
   old prices→`srp`, and the counted quantity→`shelf_stock` (with `back_stock`
-  0).
+  0). Newer databases also migrate in place to add the default
+  `discontinued` flag (0 = active).
+- **Discontinued products** — tick **Discontinued / no longer available** in
+  the product-details window or the quick checkbox above the table (works on
+  one or multiple selected rows). Discontinued products stay in the database
+  with a `DISCONTINUED ·` prefix in the Product column, can still be edited,
+  searched, exported and looked up, and remain available in case another
+  vendor is found; uncheck to mark active again. The flag syncs with cloud
+  sync/Undo history and is included in CSV/JSON exports.
 - **Labeled databases** — one SQLite file per aisle/section/store, switchable
   from the GUI dropdown or with `--label` on the CLI; the GUI **Edit
   databases…** popup reorders, copies, renames, clears and deletes them
@@ -529,7 +538,7 @@ participating in the shared multi-user cloud without manual clicks:
 
 `upc` (PK) · `title` · `brand` · `vendor` · `description` ·
 `category` · `gpc_category` · `size` · `image_url` · `srp` · `cost` ·
-`shelf_stock` · `back_stock` · `allergens` ·
+`shelf_stock` · `back_stock` · `discontinued` (0/1) · `allergens` ·
 `ingredients` · `nutriments` (JSON) · `lookup_status`
 (`found`/`not_found`) · `lookup_sources` · `quantity_on_hand` ·
 `last_scanned_at` · `created_at` · `updated_at` · cloud sync
@@ -561,7 +570,7 @@ to the SQLite databases and are git-ignored with the rest of `databases/`.
 ## Tests
 
 ```bash
-python3 -m unittest test_inventory -v   # 111 offline tests, incl. mocked-HTTP lookup mapping, bulk re-lookup selection, schema migration, stock warning (also runs under pytest if installed)
+python3 -m unittest test_inventory -v   # 121 offline tests, incl. mocked-HTTP lookup mapping, bulk re-lookup/delete selection, schema migration, discontinued flag, undo history, stock warning (also runs under pytest if installed)
 ```
 
 ## Troubleshooting
