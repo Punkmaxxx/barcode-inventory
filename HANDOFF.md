@@ -21,10 +21,20 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
-- `python3 -m unittest test_inventory`: **101/101 tests pass** (and clean under
+- `python3 -m unittest test_inventory`: **106/106 tests pass** (and clean under
   `-W error::ResourceWarning` since 2026-12-18, after closing unclosed
   `HTTPError` response bodies in the provider 404 paths, `lookup_chain`'s
   exception handler, and `cloud_sync.py` HTTP errors).
+- **Multi-select Re-lookup (2026-12-18)** — `_selected_codes()` returns every
+  selected Treeview row in current on-screen order; `↻ Re-lookup` now queues
+  **all** selected rows through the existing per-database FIFO lookup queue
+  instead of only the first (logs `Queued N product(s) for re-lookup` and
+  reports already-queued duplicates). `_queue_refresh()` returns bool and
+  supports a quiet mode; Live Mode re-lookups now use the live worker queue
+  with `action:"relookup"` items, `_live_relookup_codes` dedupe, and
+  `relookup` result events (no blocking network on the Tk thread). Tests:
+  `TestBulkRelookup` (screen-order selection, all rows queued, already-queued
+  summary, empty-selection hint, live queue FIFO) → `test_inventory` 106/106.
 - **Sync Data + toolbar layout + multi-user hardening** (2026-12-17) —
   desktop toolbar now keeps database selector / `+ New database` /
   `Edit databases…` / **Sync Data** on the top row; `Audit catalog` and

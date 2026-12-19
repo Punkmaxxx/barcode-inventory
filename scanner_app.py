@@ -1502,6 +1502,7 @@ class ScannerApp:
         self._live_paused = threading.Event()
         self._live_paused.set()
         self._live_pending = 0
+        self._live_relookup_codes: set[str] = set()
         self._live_resolving = False
         self._live_refreshing = False
         self._live_refresh_id = None
@@ -1869,9 +1870,17 @@ class ScannerApp:
                 arrow = "  ▼" if self._sort_desc else "  ▲"
             self.tree.heading(col, text=base + arrow)
 
+    def _selected_codes(self) -> list[str]:
+        """All selected rows, in their current on-screen order."""
+        selected = set(self.tree.selection())
+        if not selected:
+            return []
+        ordered = [iid for iid in self.tree.get_children() if iid in selected]
+        return ordered or [iid for iid in self.tree.selection() if iid in selected]
+
     def _selected_code(self) -> str | None:
-        sel = self.tree.selection()
-        return sel[0] if sel else None
+        codes = self._selected_codes()
+        return codes[0] if codes else None
 
     # ------------------------------------------------------------------
     # Inline category picker in the main screen (selected row)
@@ -2480,8 +2489,26 @@ class ScannerApp:
                 continue
             cfg = item.get("cfg") or self._live_cfg
             if cfg is None:
-                self._live_results.put(("scan", item, None,
+                kind = "relookup" if item.get("action") == "relookup" else "scan"
+                self._live_results.put((kind, item, None,
                                         cloud_sync.CloudSyncError("Cloud settings missing.")))
+                continue
+            if item.get("action") == "relookup":
+                payload = {"db": item["db"], "upc": item["code"], "op_id": item["op_id"]}
+                data = None
+                err = None
+                for attempt in range(3):
+                    try:
+                        data = cloud_sync.live_request(cfg, "POST", "/api/inventory/relookup",
+                                                       payload, timeout=30)
+                        err = None
+                        break
+                    except cloud_sync.CloudSyncError as exc:
+                        err = exc
+                        if exc.status or attempt == 2:
+                            break
+                        time.sleep(1.0 + attempt)
+                self._live_results.put(("relookup", item, data, err))
                 continue
             payload = {
                 "db": item["db"], "upc": item["code"], "quantity_delta": 1,
@@ -2767,6 +2794,28 @@ class ScannerApp:
             if changed:
                 self._log(f"Live refresh: {changed} cloud row(s) synced ({(res or {}).get('databases', 0)} databases)")
             self._schedule_live_refresh(30000)
+            return
+        if kind == "relookup":
+            item, data, err = ev[1], ev[2], ev[3]
+            code = item.get("code") or ""
+            slug = item.get("db") or ""
+            self._live_relookup_codes.discard(code)
+            self._live_pending = max(0, self._live_pending - 1)
+            if err:
+                self._log(f"{code}: live re-lookup failed: {err}")
+                self._update_queue_status()
+                return
+            prod = (data or {}).get("product") or {}
+            if prod and slug:
+                self._mirror_import(slug, prod)
+            check = (data or {}).get("lookup") or {}
+            if check.get("found"):
+                self._log(f"{code}: live re-lookup found via {check.get('source') or 'online'}")
+            else:
+                self._log(f"{code}: live re-lookup found no new match")
+            if self.live_mode and slug and slugify(self.label) == slug:
+                self.refresh_list(prefer_code=code)
+            self._update_queue_status()
             return
         if kind == "scan":
             item, data, err = ev[1], ev[2], ev[3]
@@ -3492,26 +3541,61 @@ class ScannerApp:
             self.refresh_list()
             self._update_queue_status()
 
-    def _queue_refresh(self, code: str) -> None:
+    def _queue_live_relookup(self, code: str) -> bool:
+        """Queue one live-mode re-lookup on the existing live worker."""
+        if code in self._live_relookup_codes:
+            return False
+        slug = self._current_slug()
+        self._live_relookup_codes.add(code)
+        craft = {
+            "action": "relookup", "db": slug, "code": code,
+            "op_id": self._live_op_id("relookup"), "cfg": self._live_cfg,
+            "label": self.label,
+        }
+        self._live_pending += 1
+        self._live_q.put(craft)
+        return True
+
+    def _queue_refresh(self, code: str, log: bool = True) -> bool:
         """Queue a re-lookup for an existing row (quantity is not changed)."""
         if self.live_mode:
-            self._live_relookup(code)
-            return
+            added = self._queue_live_relookup(code)
+            if not added and log:
+                self._log(f"{code}: lookup already queued or running")
+            if added:
+                self._update_queue_status()
+            return added
         db_slug = self._current_slug()
         if code in self._pending_jobs.get(db_slug, {}):
-            self._log(f"{code}: lookup already queued or running")
-            return
+            if log:
+                self._log(f"{code}: lookup already queued or running")
+            return False
         self.db.queue_lookup(code)
         self._enqueue_lookup_job(db_slug, code)
-        self._log(f"{code}: queued for refreshing product information...")
+        if log:
+            self._log(f"{code}: queued for refreshing product information...")
         self._update_queue_status()
+        return True
 
     def _refresh_selected(self) -> None:
-        code = self._selected_code()
-        if not code:
-            self._log("Select a product row first.")
+        codes = self._selected_codes()
+        if not codes:
+            self._log("Select at least one product row first.")
             return
-        self._queue_refresh(code)
+        queued = 0
+        skipped = 0
+        for code in codes:
+            if self._queue_refresh(code, log=False):
+                queued += 1
+            else:
+                skipped += 1
+        if queued:
+            noun = "product" if queued == 1 else "products"
+            suffix = f" ({skipped} already queued or running)" if skipped else ""
+            self._log(f"Queued {queued} {noun} for re-lookup{suffix}.")
+        else:
+            self._log(f"All {len(codes)} selected product(s) are already queued or running.")
+        self._update_queue_status()
 
     def _show_export_menu(self) -> None:
         """Show an export format picker."""

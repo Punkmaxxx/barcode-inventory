@@ -4,6 +4,7 @@
 import io
 import json
 import os
+import queue
 import re
 import shutil
 import sqlite3
@@ -25,7 +26,7 @@ import inventory_db
 from inventory_db import (DEFAULT_DATABASE_LABEL, DatabaseRegistry,
                           InventoryDB, display_label, is_valid_gtin,
                           normalize_code, slugify)
-from scanner_app import is_rapid_sequence, sort_rows
+from scanner_app import ScannerApp, is_rapid_sequence, sort_rows
 
 
 class TestGtinValidation(unittest.TestCase):
@@ -846,6 +847,86 @@ class TestTableSorting(unittest.TestCase):
         unchanged = sort_rows(self.ROWS, "no-such-column", descending=True)
         self.assertEqual(unchanged, self.ROWS)
         self.assertIsNot(unchanged, self.ROWS)   # returns a copy
+
+
+class _FakeSelectionTree:
+    """Minimal Treeview stand-in: display children + selection tuple."""
+    def __init__(self, children, selected=()):
+        self._children = list(children)
+        self._selection = tuple(selected)
+
+    def get_children(self):
+        return tuple(self._children)
+
+    def selection(self):
+        return self._selection
+
+
+class TestBulkRelookup(unittest.TestCase):
+    def _app(self, children, selected):
+        app = ScannerApp.__new__(ScannerApp)
+        app.tree = _FakeSelectionTree(children, selected)  # type: ignore[assignment]
+        app.live_mode = False
+        return app
+
+    def test_selected_codes_returns_all_selected_in_screen_order(self):
+        app = self._app(["a", "b", "c", "d"], ("c", "a", "d"))
+        self.assertEqual(app._selected_codes(), ["a", "c", "d"])
+        self.assertEqual(app._selected_code(), "a")
+
+    def test_refresh_selected_queues_every_selected_row(self):
+        app = self._app(["a", "b", "c"], ("c", "a", "b"))
+        queued, logs = [], []
+        app._queue_refresh = lambda code, log=True: (queued.append(code) or True)
+        app._log = logs.append
+        app._update_queue_status = lambda: None
+        app._refresh_selected()
+        self.assertEqual(queued, ["a", "b", "c"])
+        self.assertIn("Queued 3 products for re-lookup.", logs[-1])
+
+    def test_refresh_selected_reports_already_queued_without_dropping_others(self):
+        app = self._app(["a", "b", "c"], ("a", "c"))
+        queued = []
+        def fake_queue(code, log=True):
+            if code == "a":
+                return False
+            queued.append(code)
+            return True
+        app._queue_refresh = fake_queue
+        logs = []
+        app._log = logs.append
+        app._update_queue_status = lambda: None
+        app._refresh_selected()
+        self.assertEqual(queued, ["c"])
+        self.assertIn("Queued 1 product for re-lookup (1 already queued or running).", logs[-1])
+
+    def test_refresh_selected_with_no_selection_logs_hint(self):
+        app = self._app(["a", "b"], ())
+        logs = []
+        app._log = logs.append
+        app._update_queue_status = lambda: None
+        app._refresh_selected()
+        self.assertEqual(logs, ["Select at least one product row first."])
+
+    def test_refresh_selected_live_mode_queues_all_selected_jobs(self):
+        app = self._app(["a", "b", "c"], ("c", "a", "b"))
+        app.live_mode = True
+        app.label = "Dairy"
+        app._live_q = queue.Queue()
+        app._live_relookup_codes = set()
+        app._live_pending = 0
+        app._live_cfg = {"url": "http://example.invalid", "token": "test"}
+        app._log = lambda msg: None
+        app._update_queue_status = lambda: None
+        app._refresh_selected()
+        items = []
+        while not app._live_q.empty():
+            items.append(app._live_q.get_nowait())
+        self.assertEqual([item["code"] for item in items], ["a", "b", "c"])
+        self.assertTrue(all(item["action"] == "relookup" for item in items))
+        self.assertEqual({item["db"] for item in items}, {"dairy"})
+        self.assertEqual(app._live_pending, 3)
+        self.assertEqual(app._live_relookup_codes, {"a", "b", "c"})
 
 
 class TestUnitConversion(unittest.TestCase):

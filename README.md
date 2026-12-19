@@ -146,8 +146,11 @@ databases, live search across
 UPC/title/brand/category, double-click a row for an **editable product
 details window** (every field is a text entry, **Save changes** writes back
 to SQLite; nutrition JSON, thumbnail, inline re-lookup), and action buttons for
-**Re-lookup**, **Quantity +1/−1**, **Delete**, and **Export CSV/JSON** via
-dropdown menu (the export filename follows the current label). Click any
+**↻ Re-lookup**, **+1/−1 Qty**, **Delete**, and **Export CSV/JSON** via
+dropdown menu (the export filename follows the current label). Select multiple
+rows with Ctrl/Cmd-click or Shift-click and press **↻ Re-lookup** — every
+selected row is queued in on-screen order on the per-database FIFO lookup
+queue (quantity unchanged; summary log reports queued/skipped). Click any
 column heading to sort the table — first click sorts ascending (▲), a
 second click sorts descending (▼); the chosen sort stays active as scans
 arrive and the list refreshes.
@@ -506,7 +509,7 @@ to the SQLite databases and are git-ignored with the rest of `databases/`.
 ## Tests
 
 ```bash
-python3 -m unittest test_inventory -v   # 101 offline tests, incl. mocked-HTTP lookup mapping (also runs under pytest if installed)
+python3 -m unittest test_inventory -v   # 106 offline tests, incl. mocked-HTTP lookup mapping + bulk re-lookup selection (also runs under pytest if installed)
 ```
 
 ## Troubleshooting
