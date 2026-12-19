@@ -41,7 +41,8 @@ import tkinter.font as tkfont
 
 from inventory_db import (ALL_FIELDS, DEFAULT_CATEGORIES,
                           DEFAULT_DATABASE_LABEL, DatabaseRegistry,
-                          CategoryRegistry, InventoryDB, display_label,
+                          CategoryRegistry, INTEGER_FIELDS, PRICE_FIELDS,
+                          TEXT_FIELDS, InventoryDB, display_label,
                           gs1_verified_url, is_valid_gtin, lookup_chain,
                           normalize_code, slugify)
 
@@ -184,9 +185,20 @@ SORT_KEYS = {
     "brand": lambda r: (r.get("brand") or "").lower(),
     "category": lambda r: (r.get("category") or "").lower(),
     "size": lambda r: (r.get("size") or "").lower(),
+    "srp": lambda r: float(r.get("srp") or 0),
+    "cost": lambda r: float(r.get("cost") or 0),
     "qty": lambda r: int(r.get("quantity_on_hand") or 0),
     "status": lambda r: (r.get("lookup_status") or "").lower(),
 }
+
+
+def fmt_price(value) -> str:
+    if value is None or value == "":
+        return ""
+    try:
+        return f"{float(value):.2f}"
+    except (TypeError, ValueError):
+        return str(value)
 
 
 def sort_rows(rows, column, descending=False):
@@ -211,7 +223,8 @@ class DetailPopover(tk.Toplevel):
     ``on_save(upc, fields) -> (ok, row_or_error)`` callback.
     """
 
-    PRICE_FIELDS = ("lowest_price", "highest_price")
+    PRICE_FIELDS = ("srp", "cost")
+    INTEGER_FIELDS = ("shelf_stock", "back_stock", "quantity_on_hand")
 
     def __init__(self, parent, row: dict, on_refresh=None, on_save=None,
                  categories=None):
@@ -339,14 +352,28 @@ class DetailPopover(tk.Toplevel):
             grid_row += 1
 
         add_full("Product name", "title")
-        add_pair(("Brand", "brand"), ("Size", "size"))
-        add_pair(("Manufacturer", "manufacturer"), ("Category", "category"))
-        add_pair(("GS1 category (GPC)", "gpc_category"), ("Model", "model"))
-        add_pair(("Color", "color"), ("Quantity on hand", "quantity_on_hand"))
-        add_pair(("Currency", "currency"), ("Lowest price", "lowest_price"))
-        add_pair(("Highest price", "highest_price"),
-                 ("Serving size", "serving_size"))
-        add_full("Image URL", "image_url")
+        add_pair(("Brand", "brand"), ("Vendor", "vendor"))
+        add_pair(("Category", "category"), ("Size", "size"))
+        add_pair(("GS1 category (GPC)", "gpc_category"),
+                 ("Image URL", "image_url"))
+        add_pair(("SRP", "srp"), ("Cost", "cost"))
+        add_pair(("Shelf stock", "shelf_stock"), ("Back stock", "back_stock"))
+        add_pair(("Quantity on hand", "quantity_on_hand"), None)
+        self.stock_warning_var = tk.StringVar(value="")
+        self.stock_warning_label = tk.Label(
+            form, textvariable=self.stock_warning_var,
+            font=MAC["font"] + (10, "bold"), fg="#9A3412",
+            bg="#FFEDD5", anchor="w", justify="left", wraplength=600,
+            padx=8, pady=4)
+        self.stock_warning_label.grid(row=grid_row, column=0, columnspan=4,
+                                      sticky="ew", pady=(4, 2))
+        self.stock_warning_label.grid_remove()
+        grid_row += 1
+        for key in ("shelf_stock", "back_stock", "quantity_on_hand"):
+            if key in self.vars:
+                self.vars[key].trace_add(
+                    "write", lambda *_a: self._update_stock_warning())
+        self._update_stock_warning()
         add_full("Description", "description", "text", 2)
         add_full("Allergens", "allergens", "text", 2)
         add_full("Ingredients", "ingredients", "text", 3)
@@ -421,6 +448,37 @@ class DetailPopover(tk.Toplevel):
             return "—"
         return str(value).replace("T", " ")[:19]
 
+    def _update_stock_warning(self) -> None:
+        """Warn when shelf_stock + back_stock != quantity_on_hand."""
+        if not hasattr(self, "stock_warning_label"):
+            return
+        def parse(key):
+            raw = str(self.vars.get(key).get() if key in self.vars else "").strip()
+            return int(raw) if raw != "" else 0
+        try:
+            shelf = parse("shelf_stock")
+            back = parse("back_stock")
+            qty = parse("quantity_on_hand")
+        except (TypeError, ValueError):
+            self.stock_warning_var.set(
+                "Shelf stock, back stock, and quantity on hand must be whole numbers.")
+            self.stock_warning_label.grid()
+            return
+        if shelf < 0 or back < 0 or qty < 0:
+            self.stock_warning_var.set(
+                "Shelf stock, back stock, and quantity on hand cannot be negative.")
+            self.stock_warning_label.grid()
+            return
+        if shelf + back != qty:
+            self.stock_warning_var.set(
+                f"⚠ Stock needs to be rechecked: shelf stock + back stock "
+                f"({shelf + back}) does not match quantity on hand ({qty}). "
+                f"Do a product recount.")
+            self.stock_warning_label.grid()
+        else:
+            self.stock_warning_var.set("")
+            self.stock_warning_label.grid_remove()
+
     def _refresh_info(self) -> None:
         r = self.row
         self.info_var.set(
@@ -445,17 +503,25 @@ class DetailPopover(tk.Toplevel):
                 fields[key] = None
             else:
                 try:
-                    fields[key] = float(raw.replace(",", "."))
+                    val = float(raw.replace(",", "."))
                 except ValueError:
-                    return None, (f"{key.replace('_', ' ').capitalize()} "
+                    return None, (f"{'SRP' if key == 'srp' else 'Cost'} "
                                   "must be a number (or left blank).")
-        try:
-            fields["quantity_on_hand"] = int(
-                str(fields.get("quantity_on_hand", "")).strip())
-        except ValueError:
-            return None, "Quantity on hand must be a whole number."
-        if fields["quantity_on_hand"] < 0:
-            return None, "Quantity on hand cannot be negative."
+                if val < 0:
+                    return None, (f"{'SRP' if key == 'srp' else 'Cost'} "
+                                  "cannot be negative.")
+                fields[key] = val
+        labels = {"quantity_on_hand": "Quantity on hand",
+                  "shelf_stock": "Shelf stock", "back_stock": "Back stock"}
+        for key in ("shelf_stock", "back_stock", "quantity_on_hand"):
+            raw = str(fields.get(key, "")).strip()
+            try:
+                n = int(raw) if raw != "" else (0 if key != "quantity_on_hand" else -1)
+            except ValueError:
+                return None, f"{labels[key]} must be a whole number."
+            if n < 0:
+                return None, f"{labels[key]} cannot be negative."
+            fields[key] = n
         nutr = fields.get("nutriments", "").strip()
         if nutr:
             try:
@@ -482,11 +548,15 @@ class DetailPopover(tk.Toplevel):
             if isinstance(x, (int, float)) and isinstance(y, (int, float)):
                 return abs(x - y) >= 1e-9
             return x != y
-        if key == "quantity_on_hand":
-            try:
-                return int(first or 0) != int(second or 0)
-            except (TypeError, ValueError):
-                return True
+        if key == "quantity_on_hand" or key in cls.INTEGER_FIELDS:
+            def inorm(v):
+                if v is None or str(v).strip() == "":
+                    return 0
+                try:
+                    return int(float(v))
+                except (TypeError, ValueError):
+                    return str(v).strip()
+            return inorm(first) != inorm(second)
         return str(first if first is not None else "").strip() != \
             str(second if second is not None else "").strip()
 
@@ -1493,6 +1563,7 @@ class ScannerApp:
         self._last_scan = (None, 0.0)
         self.audit_mode: bool = False
         self.inventory_audit_mode: bool = False
+        self._audit_marks: dict[str, dict[str, set[str]]] = {}
         self._inventory_audit_popup = None
         self._sync_data_dialog = None
         self._live_registry = None
@@ -1667,8 +1738,15 @@ class ScannerApp:
         self.inventory_audit_btn.pack(side="left", padx=(0, 4))
         self.inventory_audit_btn.bind("<Enter>", self._on_inventory_audit_btn_enter)
         self.inventory_audit_btn.bind("<Leave>", self._on_inventory_audit_btn_leave)
+        self.anomalies_btn = tk.Button(
+            self.audit_row, text="Anomalies", command=self._show_audit_anomalies,
+            font=MAC["font"] + (11,), bg=MAC["card"], fg=MAC["text"],
+            relief="flat", borderwidth=0, padx=10, pady=2, cursor="hand2")
+        self.anomalies_btn.pack(side="left", padx=(0, 4))
+        self.anomalies_btn.bind("<Enter>", lambda e: self.anomalies_btn.configure(bg=MAC["separator"]))
+        self.anomalies_btn.bind("<Leave>", lambda e: self.anomalies_btn.configure(bg=MAC["card"]))
         tk.Label(self.audit_row,
-                 text="Audit catalog ignores existing UPCs · Audit inventory opens a units-on-hand popup",
+                 text="Audit catalog: green = new, orange = unscanned · Anomalies lists both",
                  font=MAC["font"] + (10,), fg=MAC["tertiary"],
                  bg=MAC["bg"]).pack(side="left", padx=(8, 0))
 
@@ -1752,10 +1830,11 @@ class ScannerApp:
         table_frame = tk.Frame(root, bg=MAC["bg"])
         table_frame.pack(fill="both", expand=True, padx=24, pady=(10, 0))
 
-        cols = ("upc", "title", "brand", "category", "size", "qty", "status")
-        headings = ("UPC/EAN", "Product", "Brand", "Category", "Size", "Qty",
-                    "Lookup")
-        widths = (135, 270, 130, 160, 80, 60, 100)
+        cols = ("upc", "title", "brand", "category", "size", "srp", "cost",
+                "qty", "status")
+        headings = ("UPC/EAN", "Product", "Brand", "Category", "Size", "SRP",
+                    "Cost", "Qty", "Lookup")
+        widths = (112, 195, 88, 112, 58, 58, 58, 44, 78)
         self.tree = ttk.Treeview(table_frame, columns=cols,
                                  show="headings", height=14, style="Treeview")
         self._col_headings = dict(zip(cols, headings))
@@ -1763,8 +1842,10 @@ class ScannerApp:
             self.tree.heading(col, text=head,
                               command=lambda c=col: self._sort_by(c))
             self.tree.column(col, width=w, anchor="w")
-        self.tree.column("qty", anchor="center", width=60)
-        self.tree.column("status", anchor="center", width=100)
+        self.tree.column("srp", anchor="e", width=58)
+        self.tree.column("cost", anchor="e", width=58)
+        self.tree.column("qty", anchor="center", width=44)
+        self.tree.column("status", anchor="center", width=78)
 
         scroll = ttk.Scrollbar(table_frame, orient="vertical",
                                command=self.tree.yview)
@@ -1775,9 +1856,13 @@ class ScannerApp:
         self.tree.bind("<Double-1>", self._on_tree_double_click)
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_selection)
 
-        # Alternating row colors via tag
+        # Alternating row colors + audit catalog highlights (tags)
         self.tree.tag_configure("even", background=MAC["card"])
         self.tree.tag_configure("odd", background="#FAFAFA")
+        self.tree.tag_configure("audit-new", background="#DCFCE7",
+                                foreground="#166534")
+        self.tree.tag_configure("audit-missing", background="#FFEDD5",
+                                foreground="#9A3412")
 
         # ── Scan log ──
         log_container = tk.Frame(root, bg=MAC["bg"])
@@ -1826,6 +1911,112 @@ class ScannerApp:
             f"{s['products']} products  ·  {s['identified']} identified  ·  "
             f"{s['units']} units on hand")
 
+    def _audit_marks_for(self, db_slug: str | None = None) -> dict[str, set[str]]:
+        slug = db_slug or self._current_slug()
+        return self._audit_marks.setdefault(
+            slug, {"scanned": set(), "new": set()})
+
+    def _mark_audit_scan(self, code: str, is_new: bool = False,
+                         db_slug: str | None = None) -> None:
+        marks = self._audit_marks_for(db_slug)
+        marks["scanned"].add(code)
+        if is_new:
+            marks["new"].add(code)
+
+    def _audit_rows(self, db_slug: str | None = None) -> tuple[list[dict], list[dict]]:
+        slug = db_slug or self._current_slug()
+        marks = self._audit_marks_for(slug)
+        scanned, new_set = marks["scanned"], marks["new"]
+        rows = self.db.search("", limit=100000)
+        new_rows = sorted(
+            [r for r in rows if r["upc"] in new_set],
+            key=lambda r: ((r.get("title") or r["upc"]).lower(), r["upc"]))
+        missing_rows = sorted(
+            [r for r in rows
+             if scanned and r["upc"] not in scanned and r["upc"] not in new_set],
+            key=lambda r: ((r.get("title") or r["upc"]).lower(), r["upc"]))
+        return new_rows, missing_rows
+
+    def _show_audit_anomalies(self) -> None:
+        """Popup listing new audit additions and unscanned existing items."""
+        slug = self._current_slug()
+        new_rows, missing_rows = self._audit_rows(slug)
+        marks = self._audit_marks_for(slug)
+        win = tk.Toplevel(self.root)
+        win.title(f"Audit anomalies — {self.label}")
+        win.configure(bg=MAC["bg"])
+        win.geometry("940x620")
+        header = tk.Frame(win, bg=MAC["bg"])
+        header.pack(fill="x", padx=16, pady=(14, 6))
+        summary = (
+            f"{len(new_rows)} new item(s) added during catalog audit  ·  "
+            f"{len(missing_rows)} existing item(s) not scanned")
+        tk.Label(header, text=summary, font=MAC["font"] + (12, "bold"),
+                 fg=MAC["text"], bg=MAC["bg"], anchor="w").pack(side="left")
+        tk.Label(win,
+                 text="New = added by Audit catalog scanning (green). "
+                      "Missing = already in this catalog but not scanned in this audit (orange).",
+                 font=MAC["font"] + (10,), fg=MAC["secondary"], bg=MAC["bg"],
+                 anchor="w", justify="left").pack(fill="x", padx=16)
+        if not marks["scanned"]:
+            tk.Label(win, text="No catalog audit scans recorded for this database yet — "
+                               "turn on Audit catalog and scan the aisle.",
+                     font=MAC["font"] + (10,), fg=MAC["secondary"],
+                     bg=MAC["bg"], anchor="w").pack(fill="x", padx=16, pady=(4, 0))
+        frame = tk.Frame(win, bg=MAC["bg"])
+        frame.pack(fill="both", expand=True, padx=16, pady=(8, 6))
+        cols = ("kind", "upc", "title", "brand", "category", "size", "qty")
+        heads = ("Type", "UPC/EAN", "Product", "Brand", "Category", "Size", "Qty")
+        widths = (68, 115, 260, 120, 130, 80, 50)
+        tree = ttk.Treeview(frame, columns=cols, show="headings", height=18)
+        for c, h, w in zip(cols, heads, widths):
+            tree.heading(c, text=h)
+            tree.column(c, width=w, anchor="w")
+        tree.column("qty", anchor="center", width=50)
+        tree.tag_configure("new", background="#DCFCE7", foreground="#166534")
+        tree.tag_configure("missing", background="#FFEDD5", foreground="#9A3412")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        for r in new_rows:
+            tree.insert("", "end", tags=("new",), values=(
+                "New", r["upc"], r.get("title") or "(unknown)",
+                r.get("brand") or "", r.get("category") or "",
+                r.get("size") or "", r.get("quantity_on_hand") or 0))
+        for r in missing_rows:
+            tree.insert("", "end", tags=("missing",), values=(
+                "Missing", r["upc"], r.get("title") or "(unknown)",
+                r.get("brand") or "", r.get("category") or "",
+                r.get("size") or "", r.get("quantity_on_hand") or 0))
+        if not new_rows and not missing_rows:
+            tree.insert("", "end", values=("—", "", "No anomalies to show", "", "", "", ""))
+        bar = tk.Frame(win, bg=MAC["bg"])
+        bar.pack(fill="x", padx=16, pady=(0, 12))
+        reset_btn = tk.Button(
+            bar, text="Reset audit marks",
+            command=lambda: self._reset_audit_marks(win),
+            font=MAC["font"] + (11,), bg=MAC["card"], fg=MAC["text"],
+            relief="flat", borderwidth=0, padx=12, pady=5, cursor="hand2")
+        reset_btn.pack(side="left")
+        reset_btn.configure(state=("normal" if marks["scanned"] or marks["new"] else "disabled"))
+        close_btn = tk.Button(
+            bar, text="Close", command=win.destroy,
+            font=MAC["font"] + (11, "bold"), bg=MAC["accent"], fg="white",
+            relief="flat", borderwidth=0, padx=14, pady=5, cursor="hand2")
+        close_btn.pack(side="right")
+
+    def _reset_audit_marks(self, popup=None) -> None:
+        slug = self._current_slug()
+        self._audit_marks.pop(slug, None)
+        self.refresh_list(prefer_code=self._selected_code())
+        self._log(f"Audit marks cleared for {self.label}.")
+        if popup is not None:
+            try:
+                popup.destroy()
+            except tk.TclError:
+                pass
+
     def refresh_list(self, prefer_code: str | None = None) -> None:
         self._close_inline_category_editor()
         query = self.search_var.get() if hasattr(self, "search_var") else ""
@@ -1834,11 +2025,20 @@ class ScannerApp:
             rows = sort_rows(rows, self._sort_col, self._sort_desc)
         for iid in self.tree.get_children():
             self.tree.delete(iid)
+        marks = self._audit_marks_for(self._current_slug())
+        scanned, new_set = marks["scanned"], marks["new"]
+        highlights = bool(getattr(self, "audit_mode", False))
         for idx, r in enumerate(rows):
             tag = "even" if idx % 2 == 0 else "odd"
+            if highlights:
+                if r["upc"] in new_set:
+                    tag = "audit-new"
+                elif scanned and r["upc"] not in scanned:
+                    tag = "audit-missing"
             self.tree.insert("", "end", iid=r["upc"], tags=(tag,), values=(
                 r["upc"], r["title"] or "(unknown)", r["brand"],
-                r["category"], r["size"], r["quantity_on_hand"],
+                r["category"], r["size"], fmt_price(r.get("srp")),
+                fmt_price(r.get("cost")), r["quantity_on_hand"],
                 "✓ found" if r["lookup_status"] == "found" else "? unknown"))
         if prefer_code and self.tree.exists(prefer_code):
             self.tree.selection_set(prefer_code)
@@ -2223,10 +2423,12 @@ class ScannerApp:
                 popup.close_for_new_scan()
         self._style_audit_button()
         self._update_window_title()
+        self.refresh_list(prefer_code=self._selected_code())
         if self.audit_mode:
             self._log("Audit catalog mode ON — UPCs already in the current "
                       "database are ignored (quantity unchanged); new UPCs are "
-                      "added and queued for lookup.")
+                      "added and queued for lookup. Green = new audit item; "
+                      "orange = existing item not scanned yet.")
         else:
             self._log("Audit catalog mode OFF — normal scanning "
                       "(existing quantities increment).")
@@ -2246,6 +2448,7 @@ class ScannerApp:
                 popup.close_for_new_scan()
         self._style_audit_button()
         self._update_window_title()
+        self.refresh_list(prefer_code=self._selected_code())
         if self.inventory_audit_mode:
             self._log("Audit inventory mode ON — scanning an item in the "
                       "current database opens a units-on-hand popup; Enter "
@@ -2739,9 +2942,13 @@ class ScannerApp:
             self._open_inventory_audit_popup(code, existing)
             return
         if self.audit_mode and existing is not None:
+            self._mark_audit_scan(code, False)
             self._log(f"{code}: already in {self.label} — audit catalog "
                       f"ignored (qty unchanged: {existing['quantity_on_hand']})")
+            self.refresh_list(prefer_code=code)
             return
+        if self.audit_mode:
+            self._mark_audit_scan(code, False)
         item = {
             "code": code, "db": self._current_slug(), "audit": bool(self.audit_mode),
             "base_rev": int(existing.get("rev") or 0) if existing else 0,
@@ -2858,11 +3065,18 @@ class ScannerApp:
                 return
             self._live_pending = max(0, self._live_pending - 1)
             product = data.get("product") or {}
-            audit_ignored = bool(data.get("audit") and data["audit"].get("ignored"))
+            audit_info = data.get("audit") or {}
+            audit_ignored = bool(audit_info.get("ignored"))
+            if item.get("audit"):
+                is_new_audit = bool(audit_info.get("added")
+                                    and not audit_info.get("forced"))
+                self._mark_audit_scan(item["code"], is_new_audit, slug)
             if audit_ignored:
                 if product:
                     self._mirror_import(slug, product)
                 self._log(f"{item['code']}: live audit — already in {item.get('label', slug)} (ignored, qty unchanged)")
+                if is_current:
+                    self.refresh_list(prefer_code=item["code"])
             else:
                 if product:
                     self._mirror_import(slug, product)
@@ -3331,8 +3545,10 @@ class ScannerApp:
         audit_new = False
         if self.audit_mode:
             if existing is not None:
+                self._mark_audit_scan(code, False)
                 self._log(f"{code}: already in {self.label} — audit catalog "
                           f"ignored (qty unchanged: {existing['quantity_on_hand']})")
+                self.refresh_list(prefer_code=code)
                 return
             audit_new = True
 
@@ -3347,6 +3563,8 @@ class ScannerApp:
         # (so nothing can ever disappear from the system), then queue the
         # online lookup for this database.
         rec = self.db.record_scan(code, {"lookup_status": "not_found"}, [], 1)
+        if audit_new:
+            self._mark_audit_scan(code, True)
         db_slug = self._current_slug()
         self.db.queue_lookup(code)
         already = code in self._pending_jobs.get(db_slug, {})

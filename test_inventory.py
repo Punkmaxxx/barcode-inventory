@@ -26,7 +26,7 @@ import inventory_db
 from inventory_db import (DEFAULT_DATABASE_LABEL, DatabaseRegistry,
                           InventoryDB, display_label, is_valid_gtin,
                           normalize_code, slugify)
-from scanner_app import ScannerApp, is_rapid_sequence, sort_rows
+from scanner_app import DetailPopover, ScannerApp, is_rapid_sequence, sort_rows
 
 
 class TestGtinValidation(unittest.TestCase):
@@ -82,24 +82,30 @@ class DbTestCase(unittest.TestCase):
 
 class TestInventoryDB(DbTestCase):
     SAMPLE = {
-        "title": "Test Water 1L", "brand": "Acme", "manufacturer": "Acme Inc",
+        "title": "Test Water 1L", "brand": "Acme", "vendor": "Acme Inc",
         "description": "Still water", "category": "Water", "size": "1 L",
-        "image_url": "https://example.com/img.jpg", "lowest_price": 0.89,
-        "highest_price": 1.49, "currency": "USD", "lookup_status": "found",
+        "image_url": "https://example.com/img.jpg", "srp": 0.89,
+        "cost": 0.55, "lookup_status": "found",
     }
 
     def test_first_scan_inserts_and_counts(self):
         rec = self.db.record_scan("012000161155", dict(self.SAMPLE),
                                   ["upcitemdb"], 1)
         self.assertEqual(rec["quantity_on_hand"], 1)
+        self.assertEqual(rec["shelf_stock"], 1)
+        self.assertEqual(rec["back_stock"], 0)
         self.assertEqual(rec["title"], "Test Water 1L")
+        self.assertEqual(rec["vendor"], "Acme Inc")
         self.assertEqual(rec["lookup_sources"], "upcitemdb")
-        self.assertEqual(rec["lowest_price"], 0.89)
+        self.assertAlmostEqual(rec["srp"], 0.89)
+        self.assertAlmostEqual(rec["cost"], 0.55)
 
     def test_rescan_only_increments_quantity(self):
         self.db.record_scan("012000161155", dict(self.SAMPLE), ["upcitemdb"], 1)
         rec = self.db.record_scan("012000161155", None, [], 1)
         self.assertEqual(rec["quantity_on_hand"], 2)
+        self.assertEqual(rec["shelf_stock"], 2)
+        self.assertEqual(rec["back_stock"], 0)
         self.assertEqual(rec["title"], "Test Water 1L")  # data preserved
 
     def test_unknown_scan_stored_for_later_retry(self):
@@ -163,34 +169,114 @@ class TestInventoryDB(DbTestCase):
     def test_update_fields_edits_and_clears(self):
         self.db.record_scan("012000161155", dict(self.SAMPLE), ["upcitemdb"], 2)
         rec = self.db.update_fields("012000161155", {
-            "title": "Edited Water", "brand": "", "lowest_price": "1.25",
-            "highest_price": "", "quantity_on_hand": "7",
-            "description": "Changed", "unknown_col": "x",
+            "title": "Edited Water", "brand": "", "srp": "1.25",
+            "cost": "0.75", "shelf_stock": "4", "back_stock": "3",
+            "quantity_on_hand": "7", "description": "Changed",
+            "unknown_col": "x",
             "lookup_status": "not_found",  # read-only: must be ignored
         })
         self.assertEqual(rec["title"], "Edited Water")
         self.assertEqual(rec["brand"], "")           # explicit clear works
-        self.assertAlmostEqual(rec["lowest_price"], 1.25)
-        self.assertIsNone(rec["highest_price"])      # blank price -> NULL
+        self.assertAlmostEqual(rec["srp"], 1.25)
+        self.assertAlmostEqual(rec["cost"], 0.75)
+        self.assertEqual(rec["shelf_stock"], 4)
+        self.assertEqual(rec["back_stock"], 3)
         self.assertEqual(rec["quantity_on_hand"], 7)
         self.assertEqual(rec["description"], "Changed")
         self.assertEqual(rec["lookup_status"], "found")      # untouched
-        self.assertEqual(rec["manufacturer"], "Acme Inc")    # untouched
+        self.assertEqual(rec["vendor"], "Acme Inc")          # untouched
+        rec = self.db.update_fields("012000161155", {"srp": "", "cost": ""})
+        self.assertIsNone(rec["srp"])       # blank price -> NULL
+        self.assertIsNone(rec["cost"])
+
+    def test_stock_split_mismatch_kept_for_recount_warning(self):
+        self.db.record_scan("012000161155", dict(self.SAMPLE), ["upcitemdb"], 2)
+        rec = self.db.update_fields("012000161155", {
+            "shelf_stock": 1, "back_stock": 0, "quantity_on_hand": 2})
+        self.assertEqual((rec["shelf_stock"], rec["back_stock"],
+                          rec["quantity_on_hand"]), (1, 0, 2))
+        self.db.set_quantity("012000161155", 5)
+        rec = self.db.get("012000161155")
+        self.assertEqual((rec["shelf_stock"], rec["back_stock"],
+                          rec["quantity_on_hand"]), (5, 0, 5))
+        self.db.set_quantity("012000161155", 2)
+        rec = self.db.get("012000161155")
+        self.assertEqual(rec["shelf_stock"] + rec["back_stock"],
+                         rec["quantity_on_hand"])
 
     def test_update_fields_validation(self):
         self.db.record_scan("012000161155", dict(self.SAMPLE), ["upcitemdb"], 2)
         with self.assertRaises(ValueError):
-            self.db.update_fields("012000161155", {"lowest_price": "abc"})
+            self.db.update_fields("012000161155", {"srp": "abc"})
+        with self.assertRaises(ValueError):
+            self.db.update_fields("012000161155", {"cost": "-1"})
         with self.assertRaises(ValueError):
             self.db.update_fields("012000161155", {"quantity_on_hand": "two"})
-        rec = self.db.update_fields("012000161155", {"quantity_on_hand": -5})
-        self.assertEqual(rec["quantity_on_hand"], 0)  # clamps like set_quantity
-        self.assertEqual(rec["title"], "Test Water 1L")  # nothing else changed
+        with self.assertRaises(ValueError):
+            self.db.update_fields("012000161155", {"shelf_stock": "-1"})
+        with self.assertRaises(ValueError):
+            self.db.update_fields("012000161155", {"back_stock": "1.5"})
+        with self.assertRaises(ValueError):
+            self.db.update_fields("012000161155", {"quantity_on_hand": -5})
+        rec = self.db.get("012000161155")
+        self.assertEqual(rec["quantity_on_hand"], 2)
+        self.assertEqual(rec["title"], "Test Water 1L")  # nothing changed
 
     def test_update_fields_missing_code(self):
         self.assertIsNone(self.db.update_fields("000000000000",
                                                 {"title": "X"}))
         self.assertIsNone(self.db.get("000000000000"))  # must not insert
+
+    def test_legacy_schema_migrates_to_vendor_srp_cost_and_stock_split(self):
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            path = Path(tmp.name) / "legacy.db"
+            conn = sqlite3.connect(path)
+            conn.execute("""CREATE TABLE products (
+                upc TEXT PRIMARY KEY, title TEXT DEFAULT '', brand TEXT DEFAULT '',
+                manufacturer TEXT DEFAULT '', description TEXT DEFAULT '',
+                category TEXT DEFAULT '', gpc_category TEXT DEFAULT '',
+                size TEXT DEFAULT '', model TEXT DEFAULT '', color TEXT DEFAULT '',
+                image_url TEXT DEFAULT '', lowest_price REAL, highest_price REAL,
+                currency TEXT DEFAULT '', serving_size TEXT DEFAULT '',
+                allergens TEXT DEFAULT '', ingredients TEXT DEFAULT '',
+                nutriments TEXT DEFAULT '', lookup_status TEXT DEFAULT 'not_found',
+                lookup_sources TEXT DEFAULT '', quantity_on_hand INTEGER DEFAULT 0,
+                last_scanned_at TEXT DEFAULT '', created_at TEXT DEFAULT '',
+                updated_at TEXT DEFAULT '', rev INTEGER DEFAULT 0,
+                created_by TEXT DEFAULT '', updated_by TEXT DEFAULT '')""")
+            conn.execute(
+                "INSERT INTO products (upc, title, manufacturer, model, color, "
+                "currency, lowest_price, highest_price, serving_size, "
+                "quantity_on_hand) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("012000161155", "Legacy Water", "Old Vendor", "M1", "Red",
+                 "USD", 4.50, 5.25, "8 fl oz", 9))
+            conn.commit()
+            conn.close()
+            db = InventoryDB(str(path))
+            try:
+                row = db.get("012000161155")
+                self.assertEqual(row["vendor"], "Old Vendor")
+                self.assertEqual(row["title"], "Legacy Water")
+                self.assertAlmostEqual(row["srp"], 5.25)
+                self.assertIsNone(row["cost"])
+                self.assertEqual(row["shelf_stock"], 9)
+                self.assertEqual(row["back_stock"], 0)
+                self.assertEqual(row["quantity_on_hand"], 9)
+                for gone in ("manufacturer", "model", "color", "currency",
+                             "lowest_price", "highest_price", "serving_size"):
+                    self.assertNotIn(gone, row)
+                cols = {r["name"] for r in db.conn.execute(
+                    "PRAGMA table_info(products)")}
+                self.assertNotIn("manufacturer", cols)
+                self.assertFalse({"model", "color", "currency", "lowest_price",
+                                  "highest_price", "serving_size"} & cols)
+                backup = Path(tmp.name) / "backups" / "legacy-pre-fields.db"
+                self.assertTrue(backup.exists())
+            finally:
+                db.close()
+        finally:
+            tmp.cleanup()
 
 
 class TestLabeledDatabases(unittest.TestCase):
@@ -625,10 +711,12 @@ class TestLookupHttpMocked(unittest.TestCase):
         self.assertEqual(info["lookup_status"], "found")
         self.assertEqual(info["title"], "Potato Chips Sea Salt")
         self.assertEqual(info["brand"], "Kettle Brand")
-        self.assertEqual(info["manufacturer"], "USA")
+        self.assertEqual(info["vendor"], "USA")
         self.assertEqual(info["description"], "Crispy chips")
         self.assertEqual(info["size"], "13 oz")
-        self.assertEqual(info["serving_size"], "1 oz")
+        self.assertNotIn("serving_size", info)
+        self.assertNotIn("lowest_price", info)
+        self.assertNotIn("highest_price", info)
         self.assertEqual(info["category"], "Chips & Crisps")
         self.assertEqual(info["image_url"], "https://img.example/front.jpg")
         self.assertEqual(info["allergens"], "milk")
@@ -692,12 +780,14 @@ class TestLookupHttpMocked(unittest.TestCase):
         self.assertEqual(len(opener.urls), 5)
         self.assertEqual(info["title"], "Cola 12 fl oz")
         self.assertEqual(info["brand"], "Coca-Cola")
-        self.assertEqual(info["manufacturer"], "Coca-Cola Company")
+        self.assertEqual(info["vendor"], "Coca-Cola Company")
         self.assertEqual(info["size"], "12 fl oz")
         self.assertEqual(info["category"], "Beverages")
-        self.assertEqual(info["lowest_price"], 1.99)
-        self.assertEqual(info["highest_price"], 2.49)
-        self.assertEqual(info["currency"], "USD")
+        self.assertNotIn("lowest_price", info)
+        self.assertNotIn("highest_price", info)
+        self.assertNotIn("currency", info)
+        self.assertNotIn("model", info)
+        self.assertNotIn("color", info)
         self.assertEqual(info["image_url"], "https://img.example/cola.jpg")
 
     def test_opengtindb_text_mapping(self):
@@ -847,6 +937,64 @@ class TestTableSorting(unittest.TestCase):
         unchanged = sort_rows(self.ROWS, "no-such-column", descending=True)
         self.assertEqual(unchanged, self.ROWS)
         self.assertIsNot(unchanged, self.ROWS)   # returns a copy
+
+
+class _FakeVar:
+    def __init__(self, value=""):
+        self.value = value
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+
+
+class _FakeLabel:
+    def __init__(self):
+        self.visible = False
+
+    def grid(self):
+        self.visible = True
+
+    def grid_remove(self):
+        self.visible = False
+
+
+class TestStockWarning(unittest.TestCase):
+    def _dialog(self, shelf, back, qty):
+        dlg = DetailPopover.__new__(DetailPopover)
+        dlg.vars = {"shelf_stock": _FakeVar(str(shelf)),
+                    "back_stock": _FakeVar(str(back)),
+                    "quantity_on_hand": _FakeVar(str(qty))}
+        dlg.stock_warning_var = _FakeVar("")
+        dlg.stock_warning_label = _FakeLabel()
+        return dlg
+
+    def test_mismatch_shows_recount_warning_and_match_hides_it(self):
+        dlg = self._dialog(3, 2, 6)
+        dlg._update_stock_warning()
+        self.assertTrue(dlg.stock_warning_label.visible)
+        text = dlg.stock_warning_var.get()
+        self.assertIn("Stock needs to be rechecked", text)
+        self.assertIn("shelf stock + back stock (5)", text)
+        self.assertIn("quantity on hand (6)", text)
+        self.assertIn("recount", text)
+        dlg.vars["quantity_on_hand"].set("5")
+        dlg._update_stock_warning()
+        self.assertFalse(dlg.stock_warning_label.visible)
+        self.assertEqual(dlg.stock_warning_var.get(), "")
+
+    def test_invalid_or_negative_stock_shows_warning(self):
+        dlg = self._dialog(1, -1, 2)
+        dlg._update_stock_warning()
+        self.assertTrue(dlg.stock_warning_label.visible)
+        self.assertIn("cannot be negative", dlg.stock_warning_var.get())
+        dlg = self._dialog("", "1", "2")
+        dlg.vars["shelf_stock"] = _FakeVar("x")
+        dlg._update_stock_warning()
+        self.assertTrue(dlg.stock_warning_label.visible)
+        self.assertIn("whole numbers", dlg.stock_warning_var.get())
 
 
 class _FakeSelectionTree:
@@ -1001,15 +1149,15 @@ class TestUnitConversion(unittest.TestCase):
         """Provider output with metric units is stored in English units."""
         saved = inventory_db.PROVIDERS
         inventory_db.PROVIDERS = [("p1", lambda code: ("found", {
-            "title": "Test Drink", "size": "2 L",
-            "serving_size": "1 bottle (330 ml)"}))]
+            "title": "Test Drink", "size": "2 L", "vendor": "Test Co"}))]
         try:
             info, hits, had_error = inventory_db.lookup_chain("5449000000996")
         finally:
             inventory_db.PROVIDERS = saved
         self.assertEqual(info["lookup_status"], "found")
         self.assertEqual(info["size"], "67.6 fl oz")
-        self.assertEqual(info["serving_size"], "1 bottle (11.2 fl oz)")
+        self.assertEqual(info["vendor"], "Test Co")
+        self.assertNotIn("serving_size", info)
 
     def test_lookup_chain_converts_bare_serving_quantity_size(self):
         saved = inventory_db.PROVIDERS
@@ -1514,8 +1662,8 @@ class FakeCloud:
     def _blank_row(self, slug: str, upc: str) -> dict:
         row = {field: "" for field in cloud_agent.TEXT_FIELDS}
         row.update({
-            "db_slug": slug, "upc": upc, "lowest_price": None,
-            "highest_price": None, "lookup_status": "not_found",
+            "db_slug": slug, "upc": upc, "srp": None, "cost": None,
+            "shelf_stock": 0, "back_stock": 0, "lookup_status": "not_found",
             "lookup_sources": "", "quantity_on_hand": 0,
             "last_scanned_at": "", "created_at": self._now(),
             "updated_at": self._now(), "rev": 0, "deleted": 0,
@@ -1669,20 +1817,25 @@ class FakeCloud:
                 continue
             row = self._blank_row(slug, upc)
             for field in cloud_agent.ALL_FIELDS:
-                if field in ("upc", "lowest_price", "highest_price",
-                             "quantity_on_hand", "lookup_status"):
+                if field in ("upc", *cloud_agent.PRICE_FIELDS,
+                             *cloud_agent.INTEGER_FIELDS, "lookup_status"):
                     continue
                 val = p.get(field)
                 if val is not None:
                     row[field] = str(val)
-            for field in ("lowest_price", "highest_price"):
+            for field in cloud_agent.PRICE_FIELDS:
                 val = p.get(field)
                 if val is not None and val != "":
                     try:
                         row[field] = float(val)
                     except (TypeError, ValueError):
                         row[field] = None
-            row["quantity_on_hand"] = max(0, int(p.get("quantity_on_hand") or 0))
+            qty = max(0, int(p.get("quantity_on_hand") or 0))
+            row["quantity_on_hand"] = qty
+            row["shelf_stock"] = (max(0, int(p.get("shelf_stock") or 0))
+                                  if p.get("shelf_stock") is not None else qty)
+            row["back_stock"] = (max(0, int(p.get("back_stock") or 0))
+                                 if p.get("back_stock") is not None else 0)
             row["lookup_status"] = ("found" if p.get("lookup_status") == "found"
                                     else "not_found")
             row["created_at"] = str(p.get("created_at") or self._now())
@@ -1817,10 +1970,10 @@ class FakeCloud:
             if field not in payload:
                 continue
             val = payload[field]
-            if field in ("lowest_price", "highest_price"):
+            if field in cloud_agent.PRICE_FIELDS:
                 row[field] = None if val in (None, "") else float(val)
-            elif field == "quantity_on_hand":
-                row[field] = max(0, int(val))
+            elif field in cloud_agent.INTEGER_FIELDS:
+                row[field] = max(0, int(val or 0))
             else:
                 row[field] = "" if val is None else str(val)
         row["rev"] = self._next_rev()

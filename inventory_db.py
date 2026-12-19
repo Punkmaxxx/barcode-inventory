@@ -681,7 +681,7 @@ def _fetch_json(url: str):
 
 OFF_FIELDS = ("product_name,brands,manufacturing_places,generic_name,"
               "categories,quantity,serving_quantity,image_front_url,image_url,"
-              "nutriments,serving_size,allergens,ingredients_text")
+              "nutriments,allergens,ingredients_text")
 
 
 def _parse_off_product(p: dict) -> dict:
@@ -689,15 +689,12 @@ def _parse_off_product(p: dict) -> dict:
     return {
         "title": p.get("product_name") or "",
         "brand": (p.get("brands") or "").split(",")[0].strip(),
-        "manufacturer": p.get("manufacturing_places") or "",
+        "vendor": p.get("manufacturing_places") or "",
         "description": p.get("generic_name") or "",
         "category": p.get("categories") or "",
         "size": p.get("quantity") or p.get("serving_quantity") or "",
-        "model": "",
-        "color": "",
         "image_url": p.get("image_front_url") or p.get("image_url") or "",
         "nutriments": json.dumps(nutriments, sort_keys=True) if nutriments else "",
-        "serving_size": p.get("serving_size") or "",
         "allergens": p.get("allergens") or "",
         "ingredients": p.get("ingredients_text") or "",
     }
@@ -734,25 +731,14 @@ def provider_upcitemdb(code: str) -> tuple[str, dict]:
         return "not_found", {}
     it = items[0]
     images = it.get("images") or []
-    offers = it.get("offers") or []
-    prices = [o.get("price") for o in offers
-              if isinstance(o, dict) and o.get("price") is not None]
-    currency = ""
-    if offers and isinstance(offers[0], dict):
-        currency = offers[0].get("currency") or ""
     return "found", {
         "title": it.get("title") or "",
         "brand": it.get("brand") or "",
-        "manufacturer": it.get("manufacturer") or "",
+        "vendor": it.get("manufacturer") or "",
         "description": it.get("description") or "",
         "category": it.get("category") or "",
         "size": it.get("size") or "",
-        "model": it.get("model") or "",
-        "color": it.get("color") or "",
         "image_url": images[0] if images else "",
-        "lowest_price": min(prices) if prices else None,
-        "highest_price": max(prices) if prices else None,
-        "currency": currency,
     }
 
 
@@ -814,16 +800,13 @@ def provider_openlibrary(code: str) -> tuple[str, dict]:
     return "found", {
         "title": data.get("title") or "",
         "brand": publishers[0] if publishers else "",
-        "manufacturer": "",
+        "vendor": "",
         "description": "",
         "category": "Books",
         "size": f"{pages} pages" if pages else "",
-        "model": "",
-        "color": "",
         "image_url": (f"https://covers.openlibrary.org/b/id/{cover_id}-L.jpg"
                       if cover_id > 0 else ""),
         "nutriments": "",
-        "serving_size": "",
         "allergens": "",
         "ingredients": "",
     }
@@ -880,9 +863,6 @@ def lookup_chain(code: str) -> tuple[dict, list[str], bool]:
             if info.get("size"):
                 info["size"] = to_english_measures(str(info["size"]),
                                                    bare_grams=True)
-            if info.get("serving_size"):
-                info["serving_size"] = to_english_measures(
-                    str(info["serving_size"]))
             # Imported brand names share one spacing/capitalization style.
             if info.get("brand"):
                 info["brand"] = normalize_brand(str(info["brand"]))
@@ -939,18 +919,16 @@ CREATE TABLE IF NOT EXISTS products (
     upc              TEXT PRIMARY KEY,
     title            TEXT DEFAULT '',
     brand            TEXT DEFAULT '',
-    manufacturer     TEXT DEFAULT '',
+    vendor           TEXT DEFAULT '',
     description      TEXT DEFAULT '',
     category         TEXT DEFAULT '',
     gpc_category     TEXT DEFAULT '',            -- GS1 Global Product Category
     size             TEXT DEFAULT '',
-    model            TEXT DEFAULT '',
-    color            TEXT DEFAULT '',
     image_url        TEXT DEFAULT '',
-    lowest_price     REAL,
-    highest_price    REAL,
-    currency         TEXT DEFAULT '',
-    serving_size     TEXT DEFAULT '',
+    srp              REAL,                        -- suggested retail price
+    cost             REAL,                        -- unit cost
+    shelf_stock      INTEGER DEFAULT 0,           -- units on shelf
+    back_stock       INTEGER DEFAULT 0,           -- units in back stock
     allergens        TEXT DEFAULT '',
     ingredients      TEXT DEFAULT '',
     nutriments       TEXT DEFAULT '',
@@ -974,24 +952,17 @@ CREATE TABLE IF NOT EXISTS pending_lookups (
 );
 """
 
-TEXT_FIELDS = ("title", "brand", "manufacturer", "description", "category",
-               "gpc_category", "size", "model", "color", "image_url",
-               "currency", "serving_size", "allergens", "ingredients",
-               "nutriments")
-
-ALL_FIELDS = ("upc", "title", "brand", "manufacturer", "description",
-              "category", "gpc_category", "size", "model", "color",
-              "image_url", "lowest_price", "highest_price", "currency",
-              "serving_size", "allergens", "ingredients", "nutriments",
-              "lookup_status", "lookup_sources", "quantity_on_hand",
-              "last_scanned_at", "created_at", "updated_at")
+TEXT_FIELDS = ("title", "brand", "vendor", "description", "category",
+               "gpc_category", "size", "image_url", "allergens",
+               "ingredients", "nutriments")
+PRICE_FIELDS = ("srp", "cost")
+INTEGER_FIELDS = ("shelf_stock", "back_stock", "quantity_on_hand")
+ALL_FIELDS = ("upc", *TEXT_FIELDS, *PRICE_FIELDS, *INTEGER_FIELDS,
+              "lookup_status", "lookup_sources", "last_scanned_at",
+              "created_at", "updated_at")
 
 # Columns a user may edit by hand from the product-details dialog.
-EDITABLE_FIELDS = ("title", "brand", "manufacturer", "description",
-                   "category", "gpc_category", "size", "model", "color",
-                   "image_url", "lowest_price", "highest_price", "currency",
-                   "serving_size", "allergens", "ingredients",
-                   "nutriments", "quantity_on_hand")
+EDITABLE_FIELDS = (*TEXT_FIELDS, *PRICE_FIELDS, *INTEGER_FIELDS)
 
 
 # --------------------------------------------------------------------------
@@ -1281,13 +1252,75 @@ class InventoryDB:
             self.conn.commit()
 
     # -- internal helpers -------------------------------------------------
+    def _backup_before_field_migration(self) -> None:
+        """Keep a one-time SQLite backup before dropping legacy columns."""
+        if self.path == ":memory:":
+            return
+        src = Path(self.path)
+        if not src.exists():
+            return
+        backup_dir = src.parent / "backups"
+        backup_path = backup_dir / f"{src.stem}-pre-fields.db"
+        if backup_path.exists():
+            return
+        try:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            dest = sqlite3.connect(str(backup_path))
+            try:
+                self.conn.backup(dest)
+            finally:
+                dest.close()
+        except (OSError, sqlite3.Error):
+            pass
+
     def _migrate_columns(self) -> None:
-        """Add columns introduced after an older database was created."""
+        """Add/rename/drop columns introduced by the SRP/cost/stock schema."""
         cols = {row["name"] for row in
                 self.conn.execute("PRAGMA table_info(products)")}
-        if "gpc_category" not in cols:
+        legacy_names = ("manufacturer", "model", "color", "currency",
+                        "lowest_price", "highest_price", "serving_size")
+        legacy = any(name in cols for name in legacy_names)
+        if legacy:
+            self._backup_before_field_migration()
+        if "manufacturer" in cols and "vendor" not in cols:
             self.conn.execute(
-                "ALTER TABLE products ADD COLUMN gpc_category TEXT DEFAULT ''")
+                "ALTER TABLE products RENAME COLUMN manufacturer TO vendor")
+            cols.discard("manufacturer")
+            cols.add("vendor")
+        added_shelf = "shelf_stock" not in cols
+        added_back = "back_stock" not in cols
+        for col, ddl in (("vendor", "TEXT DEFAULT ''"),
+                         ("gpc_category", "TEXT DEFAULT ''"),
+                         ("srp", "REAL"), ("cost", "REAL"),
+                         ("shelf_stock", "INTEGER DEFAULT 0"),
+                         ("back_stock", "INTEGER DEFAULT 0")):
+            if col not in cols:
+                self.conn.execute(
+                    f"ALTER TABLE products ADD COLUMN {col} {ddl}")
+                cols.add(col)
+        if legacy and ("srp" in cols):
+            if "highest_price" in cols and "lowest_price" in cols:
+                self.conn.execute(
+                    "UPDATE products SET srp = COALESCE(srp, highest_price, lowest_price) "
+                    "WHERE srp IS NULL")
+            elif "lowest_price" in cols:
+                self.conn.execute(
+                    "UPDATE products SET srp = COALESCE(srp, lowest_price) "
+                    "WHERE srp IS NULL")
+            elif "highest_price" in cols:
+                self.conn.execute(
+                    "UPDATE products SET srp = COALESCE(srp, highest_price) "
+                    "WHERE srp IS NULL")
+        if legacy or added_shelf or added_back:
+            # Existing stock had no shelf/back split: put it all on the shelf
+            # so shelf_stock + back_stock == quantity_on_hand.
+            self.conn.execute(
+                "UPDATE products SET shelf_stock = COALESCE(quantity_on_hand, 0), "
+                "back_stock = 0")
+        for col in ("color", "currency", "model", "highest_price",
+                    "lowest_price", "serving_size"):
+            if col in cols:
+                self.conn.execute(f"ALTER TABLE products DROP COLUMN {col}")
 
     @staticmethod
     def _now() -> str:
@@ -1311,42 +1344,66 @@ class InventoryDB:
                 values = {f: "" for f in TEXT_FIELDS}
                 values.update({k: v for k, v in (info or {}).items()
                                if k in TEXT_FIELDS and v})
-                lowest = (info or {}).get("lowest_price")
-                highest = (info or {}).get("highest_price")
+                srp = (info or {}).get("srp")
+                cost = (info or {}).get("cost")
+                try:
+                    srp = None if srp in (None, "") else float(srp)
+                except (TypeError, ValueError):
+                    srp = None
+                try:
+                    cost = None if cost in (None, "") else float(cost)
+                except (TypeError, ValueError):
+                    cost = None
+                qty = max(0, int(quantity_delta or 0))
+                cols = ("upc", *TEXT_FIELDS, "srp", "cost", "shelf_stock",
+                        "back_stock", "lookup_status", "lookup_sources",
+                        "quantity_on_hand", "last_scanned_at", "created_at",
+                        "updated_at")
+                vals = [code, *[values[f] for f in TEXT_FIELDS], srp, cost,
+                        qty, 0, (info or {}).get("lookup_status", "not_found"),
+                        ",".join(sources or []), qty, now, now, now]
                 self.conn.execute(
-                    """INSERT INTO products
-                       (upc, title, brand, manufacturer, description, category,
-                        gpc_category, size, model, color, image_url,
-                        lowest_price, highest_price, currency, serving_size,
-                        allergens, ingredients, nutriments, lookup_status,
-                        lookup_sources, quantity_on_hand, last_scanned_at,
-                        created_at, updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (code,
-                     values["title"], values["brand"], values["manufacturer"],
-                     values["description"], values["category"],
-                     values["gpc_category"], values["size"], values["model"],
-                     values["color"], values["image_url"], lowest, highest,
-                     values["currency"], values["serving_size"],
-                     values["allergens"], values["ingredients"],
-                     values["nutriments"],
-                     (info or {}).get("lookup_status", "not_found"),
-                     ",".join(sources or []), quantity_delta,
-                     now, now, now))
+                    f"INSERT INTO products ({', '.join(cols)}) "
+                    f"VALUES ({','.join('?' for _ in cols)})", vals)
             else:
-                sets = ["quantity_on_hand = quantity_on_hand + ?",
-                        "last_scanned_at = ?", "updated_at = ?"]
-                params: list = [quantity_delta, now, now]
+                sets = ["last_scanned_at = ?", "updated_at = ?"]
+                params: list = [now, now]
                 for field in TEXT_FIELDS:
                     val = (info or {}).get(field)
                     if val:
                         sets.append(f"{field} = ?")
                         params.append(val)
-                for field in ("lowest_price", "highest_price"):
+                for field in PRICE_FIELDS:
                     val = (info or {}).get(field)
-                    if val is not None:
-                        sets.append(f"{field} = ?")
-                        params.append(val)
+                    if val not in (None, ""):
+                        try:
+                            sets.append(f"{field} = ?")
+                            params.append(float(val))
+                        except (TypeError, ValueError):
+                            pass
+                if quantity_delta:
+                    old_qty = int(row["quantity_on_hand"] or 0)
+                    old_shelf = int(row["shelf_stock"] or 0)
+                    old_back = int(row["back_stock"] or 0)
+                    new_total = max(0, old_qty + quantity_delta)
+                    if old_shelf + old_back == old_qty:
+                        if quantity_delta >= 0:
+                            new_shelf = old_shelf + quantity_delta
+                            new_back = old_back
+                        else:
+                            reduce = -quantity_delta
+                            take = min(old_shelf, reduce)
+                            new_shelf = old_shelf - take
+                            new_back = max(0, old_back - (reduce - take))
+                        if new_shelf + new_back != new_total:
+                            new_back = min(new_back, new_total)
+                            new_shelf = new_total - new_back
+                    else:
+                        new_back = min(old_back, new_total)
+                        new_shelf = new_total - new_back
+                    sets.extend(["quantity_on_hand = ?", "shelf_stock = ?",
+                                 "back_stock = ?"])
+                    params.extend([new_total, new_shelf, new_back])
                 status = (info or {}).get("lookup_status")
                 if status:
                     sets.append("lookup_status = ?")
@@ -1410,23 +1467,35 @@ class InventoryDB:
                 return "skipped"
             cols_list = list(ALL_FIELDS) + ["rev", "created_by", "updated_by"]
             vals: list = []
+            qty_fallback = max(0, int(rec.get("quantity_on_hand") or 0))
+            srp_raw = rec.get("srp")
+            if srp_raw in (None, "") and rec.get("highest_price") not in (None, ""):
+                srp_raw = rec.get("highest_price")
+            if srp_raw in (None, "") and rec.get("lowest_price") not in (None, ""):
+                srp_raw = rec.get("lowest_price")
             for field in ALL_FIELDS:
                 v = rec.get(field)
                 if field == "upc":
                     vals.append(code)
-                elif field in ("lowest_price", "highest_price"):
-                    if v is None or v == "":
+                elif field in PRICE_FIELDS:
+                    raw = srp_raw if field == "srp" else v
+                    if raw is None or raw == "":
                         vals.append(None)
                     else:
                         try:
-                            vals.append(float(v))
+                            vals.append(float(raw))
                         except (TypeError, ValueError):
                             vals.append(None)
-                elif field == "quantity_on_hand":
-                    try:
-                        vals.append(max(0, int(v or 0)))
-                    except (TypeError, ValueError):
+                elif field in INTEGER_FIELDS:
+                    if field == "shelf_stock" and ("shelf_stock" not in rec or v is None):
+                        vals.append(qty_fallback)
+                    elif field == "back_stock" and ("back_stock" not in rec or v is None):
                         vals.append(0)
+                    else:
+                        try:
+                            vals.append(max(0, int(v or 0)))
+                        except (TypeError, ValueError):
+                            vals.append(0)
                 elif field == "lookup_status":
                     vals.append("found" if v == "found" else "not_found")
                 else:
@@ -1488,10 +1557,17 @@ class InventoryDB:
         return count
 
     def set_quantity(self, code: str, quantity: int) -> None:
+        new_total = max(0, int(quantity))
         with self._lock:
+            row = self.conn.execute(
+                "SELECT back_stock FROM products WHERE upc = ?", (code,)).fetchone()
+            old_back = max(0, int((row["back_stock"] if row else 0) or 0))
+            new_back = min(old_back, new_total)
+            new_shelf = new_total - new_back
             self.conn.execute(
-                "UPDATE products SET quantity_on_hand = ?, updated_at = ? "
-                "WHERE upc = ?", (max(0, quantity), self._now(), code))
+                "UPDATE products SET quantity_on_hand = ?, shelf_stock = ?, "
+                "back_stock = ?, updated_at = ? WHERE upc = ?",
+                (new_total, new_shelf, new_back, self._now(), code))
             self.conn.commit()
 
     def delete(self, code: str) -> bool:
@@ -1531,21 +1607,38 @@ class InventoryDB:
         for key, value in fields.items():
             if key not in EDITABLE_FIELDS:
                 continue
-            if key in ("lowest_price", "highest_price"):
+            if key in PRICE_FIELDS:
                 if value is None or str(value).strip() == "":
                     updates[key] = None
                 else:
                     try:
-                        updates[key] = float(value)
+                        price = float(value)
                     except (TypeError, ValueError):
                         raise ValueError(
-                            f"{key.replace('_', ' ')} must be a number")
-            elif key == "quantity_on_hand":
-                try:
-                    updates[key] = max(0, int(value))
-                except (TypeError, ValueError):
-                    raise ValueError(
-                        "quantity on hand must be a whole number")
+                            f"{'SRP' if key == 'srp' else 'Cost'} must be a number")
+                    if price < 0:
+                        raise ValueError(
+                            f"{'SRP' if key == 'srp' else 'Cost'} cannot be negative")
+                    updates[key] = price
+            elif key in INTEGER_FIELDS:
+                raw = str(value if value is not None else "").strip()
+                if raw == "" and key in ("shelf_stock", "back_stock"):
+                    n = 0
+                else:
+                    try:
+                        n = int(raw)
+                    except (TypeError, ValueError):
+                        label = {"quantity_on_hand": "quantity on hand",
+                                 "shelf_stock": "shelf stock",
+                                 "back_stock": "back stock"}[key]
+                        raise ValueError(
+                            f"{label} must be a whole number (0 or more)")
+                if n < 0:
+                    label = {"quantity_on_hand": "quantity on hand",
+                             "shelf_stock": "shelf stock",
+                             "back_stock": "back stock"}[key]
+                    raise ValueError(f"{label} cannot be negative")
+                updates[key] = n
             else:
                 updates[key] = "" if value is None else str(value)
         with self._lock:
@@ -1610,6 +1703,5 @@ if __name__ == "__main__":  # quick smoke test: python inventory_db.py <upc>
     code = sys.argv[1] if len(sys.argv) > 1 else "012000161155"
     info, hits = lookup_and_report(code)
     print("valid GTIN:", is_valid_gtin(code), "| providers:", hits)
-    for k in ("title", "brand", "size", "category", "image_url",
-              "lowest_price", "highest_price", "currency"):
+    for k in ("title", "brand", "vendor", "size", "srp", "cost"):
         print(f"  {k}: {info.get(k)!r}")

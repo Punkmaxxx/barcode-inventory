@@ -38,8 +38,8 @@ from pathlib import Path
 
 import cloud_sync
 from inventory_db import (
-    ALL_FIELDS, EDITABLE_FIELDS, TEXT_FIELDS, CategoryRegistry, DatabaseRegistry,
-    InventoryDB, display_label, slugify,
+    ALL_FIELDS, EDITABLE_FIELDS, INTEGER_FIELDS, PRICE_FIELDS, TEXT_FIELDS,
+    CategoryRegistry, DatabaseRegistry, InventoryDB, display_label, slugify,
 )
 
 DEFAULT_PULL_INTERVAL = 30.0
@@ -62,7 +62,7 @@ def editable_payload(fields: dict) -> dict:
     for key, value in (fields or {}).items():
         if key not in EDITABLE_FIELDS:
             continue
-        if key in ("lowest_price", "highest_price"):
+        if key in PRICE_FIELDS:
             if value is None or str(value).strip() == "":
                 out[key] = None
             else:
@@ -70,9 +70,9 @@ def editable_payload(fields: dict) -> dict:
                     out[key] = float(value)
                 except (TypeError, ValueError):
                     continue
-        elif key == "quantity_on_hand":
+        elif key in INTEGER_FIELDS:
             try:
-                out[key] = max(0, int(value))
+                out[key] = max(0, int(value or 0))
             except (TypeError, ValueError):
                 continue
         else:
@@ -81,7 +81,7 @@ def editable_payload(fields: dict) -> dict:
 
 
 def _field_equal(name: str, a, b) -> bool:
-    if name in ("lowest_price", "highest_price"):
+    if name in PRICE_FIELDS:
         def norm(v):
             if v is None or v == "":
                 return None
@@ -90,7 +90,7 @@ def _field_equal(name: str, a, b) -> bool:
             except (TypeError, ValueError):
                 return None
         return norm(a) == norm(b)
-    if name == "quantity_on_hand":
+    if name in INTEGER_FIELDS:
         try:
             return int(a or 0) == int(b or 0)
         except (TypeError, ValueError):
@@ -693,6 +693,12 @@ class CloudAgent:
                     pushed["db_slug"] = slug
                     pushed["quantity_on_hand"] = max(
                         0, int(rec.get("quantity_on_hand") or 0) - scan_delta)
+                    if scan_delta:
+                        shelf = max(0, int(rec.get("shelf_stock") or 0) - scan_delta)
+                        pushed["shelf_stock"] = shelf
+                        pushed["back_stock"] = max(
+                            0, min(int(rec.get("back_stock") or 0),
+                                   pushed["quantity_on_hand"] - shelf))
                     local_rows.append((key, pushed))
                     confirm[key] = {
                         "snapshot_updated_at": str(rec.get("updated_at") or ""),
@@ -845,7 +851,7 @@ class CloudAgent:
                                     val = product.get(field)
                                     if val:
                                         info[field] = str(val)
-                                for field in ("lowest_price", "highest_price"):
+                                for field in PRICE_FIELDS:
                                     if product.get(field) is not None:
                                         info[field] = product.get(field)
                                 if product.get("lookup_status") == "found":
@@ -872,6 +878,18 @@ class CloudAgent:
                                             local_row.get("quantity_on_hand")
                                             or 0):
                                     db.set_quantity(upc, target)
+                                if target is not None \
+                                        and product.get("shelf_stock") is not None \
+                                        and product.get("back_stock") is not None:
+                                    try:
+                                        back = min(max(0, int(product.get("back_stock") or 0)), target)
+                                        shelf = max(0, target - back)
+                                        db.update_fields(upc, {
+                                            "shelf_stock": shelf,
+                                            "back_stock": back,
+                                        })
+                                    except (TypeError, ValueError):
+                                        pass
                             db.update_cloud_meta(
                                 upc, int(product.get("rev") or 0),
                                 created_by=(str(product.get("created_by"))

@@ -21,10 +21,26 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
-- `python3 -m unittest test_inventory`: **106/106 tests pass** (and clean under
+- `python3 -m unittest test_inventory`: **110/110 tests pass** (and clean under
   `-W error::ResourceWarning` since 2026-12-18, after closing unclosed
   `HTTPError` response bodies in the provider 404 paths, `lookup_chain`'s
   exception handler, and `cloud_sync.py` HTTP errors).
+- **Product fields + stock split + audit highlights + mobile (2026-12-19)** —
+  products now use `vendor` (renamed from `manufacturer`), numeric `srp` and
+  `cost` (shown in the main table), and `shelf_stock`/`back_stock` replacing
+  `lowest_price`/`serving_size`; `model`, `color`, `currency`, `highest_price`
+  are removed. Opening a legacy DB makes a one-time
+  `backups/<stem>-pre-fields.db` backup and migrates in place
+  (`manufacturer`→`vendor`, old prices→`srp`, old qty→`shelf_stock`).
+  Scans increment shelf stock; `set_quantity` preserves back stock and adjusts
+  shelf so the split matches total. The details window shows a warning when
+  `shelf_stock + back_stock != quantity_on_hand` (or invalid/negative stock)
+  telling the user to recount. Audit catalog now marks newly added rows green
+  (`audit-new`) and unscanned catalog rows amber (`audit-missing`), only in
+  Audit catalog mode, and an **Anomalies** button opens a popup listing just
+  those new/missing rows with a per-DB reset. Web `/inventory/` mirrors all of
+  this and adds compact mobile cards plus a read-only scrollable mobile Table
+  mode (view + heading sort only). Tests: `test_inventory` **110/110**.
 - **Multi-select Re-lookup (2026-12-18)** — `_selected_codes()` returns every
   selected Treeview row in current on-screen order; `↻ Re-lookup` now queues
   **all** selected rows through the existing per-database FIFO lookup queue

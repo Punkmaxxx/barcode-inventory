@@ -14,6 +14,17 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
   Open Food Facts family, UPCitemdb, OpenGtinDB, Open Library) checked in
   order — the first source that has the product wins.
 - **Quantity tracking** — every re-scan increments `quantity_on_hand`.
+  Stock is split into **shelf stock** and **back stock**; scans add to shelf
+  stock, absolute counts preserve back stock, and the product-details window
+  warns when `shelf stock + back stock` does not equal quantity on hand so a
+  recount can be done.
+- **SRP, Cost and Vendor** — product entries carry numeric **SRP** and
+  **Cost** plus a **Vendor** field; the main table displays SRP, Cost and Qty
+  (the old manufacturer / model / color / currency / price-range / serving-size
+  fields are removed). Opening a pre-change database automatically backs it
+  up to `backups/<name>-pre-fields.db` and migrates `manufacturer`→`vendor`,
+  old prices→`srp`, and the counted quantity→`shelf_stock` (with `back_stock`
+  0).
 - **Labeled databases** — one SQLite file per aisle/section/store, switchable
   from the GUI dropdown or with `--label` on the CLI; the GUI **Edit
   databases…** popup reorders, copies, renames, clears and deletes them
@@ -34,6 +45,12 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
   once as an unknown placeholder (qty 1) and queued for lookup like a normal
   scan. The mode stays ON across database switches/new databases, and the
   button (`Audit catalog: ON`) plus window title show the active state.
+  During Audit catalog, **newly added items are highlighted green** and
+  **catalog items not yet scanned are highlighted amber** (scanned existing
+  items keep the normal row color); highlights only appear in Audit catalog
+  and disappear in the default and Audit inventory modes. The **Anomalies**
+  button opens a popup listing just the new and unscanned items (with a
+  reset-marks action for the current database).
 - **Audit inventory mode (toolbar toggle)** — simplified stock-count flow:
   scanning an item already in the current database opens a popup asking only
   **Units on hand** (prefilled with current stock); Enter saves it as the new
@@ -216,7 +233,7 @@ simply moves on to the next source:
 | 2 | [Open Beauty Facts](https://world.openbeautyfacts.org) | cosmetics & hygiene |
 | 3 | [Open Pet Food Facts](https://world.openpetfoodfacts.org) | pet food |
 | 4 | [Open Products Facts](https://world.openproductsfacts.org) | other products |
-| 5 | [UPCitemdb](https://www.upcitemdb.com) (trial endpoint, ~100 lookups/day) | general retail: title, brand, manufacturer, description, category, size, model, color, lowest/highest price + currency, images |
+| 5 | [UPCitemdb](https://www.upcitemdb.com) (trial endpoint, ~100 lookups/day) | general retail: title, brand, vendor (from manufacturer), description, category, size, images |
 | 6 | [OpenGtinDB](https://opengtindb.org) | general EAN database (free demo queryid; may be rate-limited) |
 | 7 | [Open Library](https://openlibrary.org) | books — only queried for ISBN-13 codes (978/979) |
 
@@ -225,8 +242,8 @@ cover most groceries); UPCitemdb's small free daily quota is only spent when
 all of them miss. `lookup_sources` records which source answered.
 
 **Weights & measures are stored in English units.** When a lookup finds a
-product, its imported `size` and `serving_size` are converted automatically
-from metric to US customary units before they reach the database — e.g.
+product, its imported `size` is converted automatically
+from metric to US customary units before it reaches the database — e.g.
 `28 g` → `1 oz`, `170 g` → `6 oz`, `330 ml` → `11.2 fl oz`, `2 L` →
 `67.6 fl oz`, `16 oz`-and-up → pounds (`3000 g` → `6.6 lb`). Strings that
 already carry an English measure are normalised and lose their redundant
@@ -335,7 +352,12 @@ lookup queue exactly like a normal unknown scan. Audit mode persists when you
 switch databases or create a new one, so you can walk aisle by aisle; new-UPC
 lookups keep finishing per database through the same per-database queue. The
 button turns highlighted (`Audit catalog: ON`) and the window title appends
-`AUDIT CATALOG` while active.
+`AUDIT CATALOG` while active. While active, newly scanned items are marked
+green (`audit-new`) and unscanned catalog items are marked amber
+(`audit-missing`); the marks are per database and reset with **Anomalies** →
+**Reset audit marks** (or when switching modes). **Anomalies** opens a popup
+with only those two lists — new items added in this audit and catalog items
+missed by the scan — for quick isolated review.
 
 **Audit inventory mode (GUI):** press **Audit inventory** on the toolbar (green
 `Audit inventory: ON`; window title appends `AUDIT INVENTORY`). Scanning a UPC
@@ -479,12 +501,16 @@ participating in the shared multi-user cloud without manual clicks:
 
 ## Database schema (`products` table, SQLite)
 
-`upc` (PK) · `title` · `brand` · `manufacturer` · `description` ·
-`category` · `size` · `model` · `color` · `image_url` · `lowest_price` ·
-`highest_price` · `currency` · `serving_size` · `allergens` ·
+`upc` (PK) · `title` · `brand` · `vendor` · `description` ·
+`category` · `gpc_category` · `size` · `image_url` · `srp` · `cost` ·
+`shelf_stock` · `back_stock` · `allergens` ·
 `ingredients` · `nutriments` (JSON) · `lookup_status`
 (`found`/`not_found`) · `lookup_sources` · `quantity_on_hand` ·
-`last_scanned_at` · `created_at` · `updated_at`
+`last_scanned_at` · `created_at` · `updated_at` · cloud sync
+`rev`/`created_by`/`updated_by` columns.
+
+`shelf_stock + back_stock` should equal `quantity_on_hand`; the details window
+shows a recount warning when they differ.
 
 Each database also has an internal `pending_lookups` table (`id`, `upc`,
 `queued_at`) holding pending lookup markers so unfinished queues resume
@@ -509,7 +535,7 @@ to the SQLite databases and are git-ignored with the rest of `databases/`.
 ## Tests
 
 ```bash
-python3 -m unittest test_inventory -v   # 106 offline tests, incl. mocked-HTTP lookup mapping + bulk re-lookup selection (also runs under pytest if installed)
+python3 -m unittest test_inventory -v   # 110 offline tests, incl. mocked-HTTP lookup mapping, bulk re-lookup selection, schema migration, stock warning (also runs under pytest if installed)
 ```
 
 ## Troubleshooting
