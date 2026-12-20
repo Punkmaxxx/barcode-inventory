@@ -1934,7 +1934,7 @@ class ScannerApp:
         self.undo_btn.bind("<Enter>", lambda e: self.undo_btn.configure(bg=MAC["separator"]))
         self.undo_btn.bind("<Leave>", lambda e: self.undo_btn.configure(bg=MAC["card"]))
         self.bulk_cat_btn = tk.Button(
-            self.audit_row, text="Bulk category…", command=self._bulk_category_selected,
+            self.audit_row, text="Move to:", command=self._bulk_category_selected,
             font=MAC["font"] + (11,), bg=MAC["card"], fg=MAC["text"],
             relief="flat", borderwidth=0, padx=10, pady=2, cursor="hand2")
         self.bulk_cat_btn.pack(side="left", padx=(0, 4))
@@ -2450,12 +2450,12 @@ class ScannerApp:
                 failures.append((code, str(exc)))
         shown = category or "(no category)"
         if changed and len(codes) == 1:
-            self._log(f"{codes[0]}: category set to {shown}")
+            self._log(f"{codes[0]}: moved to category {shown}")
         elif changed:
             noun = "product" if changed == 1 else "products"
-            self._log(f"Category set to {shown} for {changed} selected {noun}.")
+            self._log(f"Moved {changed} selected {noun} to category {shown}.")
         elif len(codes) == 1:
-            self._log(f"{codes[0]}: already {shown}.")
+            self._log(f"{codes[0]}: already in category {shown}.")
         if failures:
             detail = ", ".join(f"{c} ({r})" for c, r in failures[:6])
             self._log(f"Category update failed for {len(failures)} product(s): {detail}")
@@ -2492,14 +2492,14 @@ class ScannerApp:
                 values.append(cat)
         first_cat = ((rows[0] or {}).get("category") or "") if rows else ""
         dialog = tk.Toplevel(self.root)
-        dialog.title("Bulk category change")
+        dialog.title("Move to category")
         dialog.configure(bg=MAC["card"])
         dialog.geometry("500x235")
         dialog.resizable(False, False)
         dialog.transient(self.root)
         noun = "product" if len(codes) == 1 else "products"
         tk.Label(dialog,
-                 text=f"Change category for {len(codes)} selected {noun}:",
+                 text=f"Move {len(codes)} selected {noun} to category:",
                  font=MAC["font"] + (12,), fg=MAC["text"], bg=MAC["card"],
                  anchor="w").pack(fill="x", padx=20, pady=(18, 6))
         var = tk.StringVar(value=first_cat if first_cat else NO_CATEGORY_LABEL)
@@ -2512,7 +2512,7 @@ class ScannerApp:
                  font=MAC["font"] + (10,), fg=MAC["tertiary"], bg=MAC["card"],
                  anchor="w").pack(fill="x", padx=20, pady=(4, 0))
         tk.Label(dialog,
-                 text="Applies to every selected product and is recorded as an edit for each row.",
+                 text="Moves every selected product to the chosen category (or clears it with — No category —).",
                  font=MAC["font"] + (10,), fg=MAC["tertiary"], bg=MAC["card"],
                  anchor="w", wraplength=460).pack(fill="x", padx=20, pady=(2, 0))
 
@@ -2524,7 +2524,7 @@ class ScannerApp:
 
         btn_row = tk.Frame(dialog, bg=MAC["card"])
         btn_row.pack(fill="x", padx=20, pady=(14, 0))
-        apply_btn = tk.Button(btn_row, text="Apply to selected", command=apply,
+        apply_btn = tk.Button(btn_row, text="Move selected", command=apply,
                               font=MAC["font"] + (11,), bg=MAC["accent"], fg="white",
                               relief="flat", borderwidth=0, padx=12, pady=4,
                               cursor="hand2")
@@ -2654,7 +2654,7 @@ class ScannerApp:
             detail = ", ".join(details)
             msg = (f"Cannot delete '{name}': {used} product(s) still use it"
                    + (f" ({detail})" if detail else "")
-                   + ". Reassign them first with Bulk category…")
+                   + ". Reassign them first with Move to:")
             self._log(msg)
             return False, msg
         ok, removed = self.category_reg.remove(name)

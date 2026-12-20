@@ -25,6 +25,22 @@
   `-W error::ResourceWarning` since 2026-12-18, after closing unclosed
   `HTTPError` response bodies in the provider 404 paths, `lookup_chain`'s
   exception handler, and `cloud_sync.py` HTTP errors).
+- **Move to: category label (2026-12-20)** — renamed the multi-select
+  category button/dialog to the requested **Move to:** wording (dialog title
+  “Move to category”, `Move N selected product(s) to category:`, primary
+  `Move selected`), logs/notices say `Moved … to category …`, and Manage
+  categories delete refusal tells the user to reassign with `Move to:`. Works
+  for one or many selected rows (category only on desktop; web modal also has
+  optional discontinued status and a Leave category unchanged option for
+  mixed selections). Shell cache bumped to `spoiled-rotten-shell-v19`; no D1
+  migration. Deployed Worker
+  **`c8922f61-c1fc-4129-a0d1-e90e0ca4c65e`** (supersedes
+  `9973760b-a583-49fa-8e9c-af8df3bca6d3`); live `/inventory/` +
+  `/inventory/app.js` contain `Move to:`/`Move to category`/`Move selected`,
+  `/sw.js` shell v19, health 200 with security headers, unauth state 401.
+  Xvfb GUI and local browser verified button text, modal, moving 4 selected
+  products to `Chips & Crisps`, preserved selection and notice. Tests:
+  **inventory 124/124**, **web 55/55**, **spoilage 35/35**.
 - **Save & close on product edit dialogs (2026-12-20)** — desktop
   `DetailPopover` now has a primary **Save & close** button (`_save(close_after=True)`)
   beside **Save changes**; Save & close validates, saves, and destroys the
@@ -42,9 +58,9 @@
 - **Bulk actions + category management (2026-12-19)** — all multi-select
   actions now apply to the whole selection: `+1 Qty`/`−1 Qty`
   (`_adjust_qty`), quick category dropdown (`_set_category_for_codes`), quick
-  discontinued checkbox, delete and re-lookup. New **Bulk category…** button
-  on the audit row opens a picker that assigns one category to every selected
-  row (history recorded per row, selection preserved). New **Manage
+  discontinued checkbox, delete and re-lookup. New **Move to:** button (formerly
+  Bulk category…) on the audit row opens a picker that assigns one category
+  to every selected row (history recorded per row, selection preserved). New **Manage
   categories…** search-row dialog lists every registry + orphan category with
   cross-database product counts and supports rename/delete: rename updates all
   products in every local DB (base-class `InventoryDB.update_fields` so cloud
@@ -58,7 +74,7 @@
   `PATCH`/`DELETE /api/inventory/categories` ops with `ensure:true`; cloud
   pull applies category tombstones (removes local registry entries) as well as
   new categories. Web `/inventory/` got the matching endpoints and UI
-  (`Bulk category…`, `+1 Qty`, `−1 Qty`, `Manage categories…`, including
+  (`Move to:`, `+1 Qty`, `−1 Qty`, `Manage categories…`, including
   optional discontinued change on bulk category apply). Tests: **124/124**;
   desktop Xvfb GUI verification covered bulk qty, quick + bulk category
   dialogs, manage-categories dialog, cross-DB rename, delete refusal/removal,

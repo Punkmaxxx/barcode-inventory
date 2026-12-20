@@ -13,8 +13,8 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
 - **Product lookup** from Open Food Facts, UPCitemdb, OpenGtinDB and Open Library; unknown items are saved and queued for re-lookup.
 - **Labeled SQLite databases** — one per aisle/section, with a persistent per-database FIFO lookup queue.
 - **Current product fields** — Vendor, SRP, Cost, Shelf stock, Back stock and a **Discontinued / no longer available** flag on the edit form and main table (kept in the database for reference; legacy fields auto-migrate with a backup).
-- **Multi-select bulk actions** — select several rows with Ctrl/Shift or checkbox clicks; **⌫ Delete**, **↻ Re-lookup**, **+1 Qty** and **−1 Qty** apply to every selected product, and **Bulk category…** on the audit (second) row opens a category dialogue for the whole selection. The quick category dropdown and the Discontinued checkbox also apply to all selected rows. Each row change is recorded individually in Undo history. Confirmation previews the count for destructive deletes; recent deletions remain restorable.
-- **Manage categories…** — a search-row dialogue lists every preset/custom category with cross-database usage counts. Rename moves all products in every local database to the new name (including orphan categories present only on imported rows) and queues one cloud `category-rename` op; delete is refused while any product still uses the category (reassign with **Bulk category…** first) and otherwise queues `category-delete`. Saved `databases/categories.json` is authoritative, so renamed/deleted built-in defaults stay changed, and cloud category tombstones update other desktops' registries during sync.
+- **Multi-select bulk actions** — select several rows with Ctrl/Shift or checkbox clicks; **⌫ Delete**, **↻ Re-lookup**, **+1 Qty** and **−1 Qty** apply to every selected product, and **Move to:** on the audit (second) row opens a category picker for the whole selection (one or many rows; formerly labeled Bulk category…). The quick category dropdown and the Discontinued checkbox also apply to all selected rows. Each row change is recorded individually in Undo history. Confirmation previews the count for destructive deletes; recent deletions remain restorable.
+- **Manage categories…** — a search-row dialogue lists every preset/custom category with cross-database usage counts. Rename moves all products in every local database to the new name (including orphan categories present only on imported rows) and queues one cloud `category-rename` op; delete is refused while any product still uses the category (reassign with **Move to:** first) and otherwise queues `category-delete`. Saved `databases/categories.json` is authoritative, so renamed/deleted built-in defaults stay changed, and cloud category tombstones update other desktops' registries during sync.
 - **Undo changes… (per-user recent edits)** — opens a query window listing
   the last 4 edits by the current desktop user in the current database
   (`edit_history` table in each SQLite file; keyed by OS login unless
@@ -78,9 +78,9 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
   pick or clear a preset category and save immediately, without opening the
   product-details window. The dropdown applies the chosen category to every
   selected row; for a brand-wide change select all matching rows and use
-  **Bulk category…** on the audit row (opens a category picker for the whole
-  selection) or **Manage categories…** to rename the category itself across
-  all local databases.
+  **Move to:** on the audit row (opens a category picker titled “Move to
+  category” for the whole selection) or **Manage categories…** to rename the
+  category itself across all local databases.
 - **Audit catalog mode (toolbar toggle)** — curate a database against the
   physical aisle: scanning a UPC already present in the current database is
   ignored completely (no quantity change, no lookup); an unseen UPC is added
@@ -316,7 +316,7 @@ spacing) and duplicates are refused. **Manage categories…** lists every
 registry + orphan category with usage counts across local databases and lets
 you rename or delete it: rename updates all products using that name (and
 queues one cloud `category-rename` op); delete is refused while any product
-still uses it, so reassign those products first with **Bulk category…**.
+still uses it, so reassign those products first with **Move to:**.
 Renamed/deleted built-in defaults stay changed because the saved category
 list is now authoritative; cloud category tombstones update other desktops'
 registries during sync. The existing Chips database was remapped to presets —
