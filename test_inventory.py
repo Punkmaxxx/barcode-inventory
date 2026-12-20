@@ -154,6 +154,21 @@ class TestInventoryDB(DbTestCase):
         self.assertIsNone(self.db.get("012000161155"))
         self.assertFalse(self.db.delete("012000161155"))
 
+    def test_category_lookup_helpers(self):
+        self.db.record_scan("012000161155", {**self.SAMPLE, "category": "Chips & Crisps"},
+                            ["upcitemdb"], 2)
+        self.db.record_scan("036000291452", {**self.SAMPLE, "title": "Pretzels",
+                                             "category": "chips & crisps"}, [], 1)
+        self.db.record_scan("5449000000996", {"lookup_status": "found", "title": "Other",
+                                              "category": "Yogurt"}, [], 1)
+        self.db.record_scan("5449000000997", {"lookup_status": "not_found"}, [], 1)
+        self.assertEqual(self.db.category_counts(),
+                         {"Chips & Crisps": 1, "chips & crisps": 1, "Yogurt": 1})
+        rows = self.db.products_in_category("CHIPS & CRISPS")
+        self.assertEqual(sorted(r["upc"] for r in rows),
+                         ["012000161155", "036000291452"])
+        self.assertEqual(self.db.products_in_category("missing"), [])
+
     def test_discontinued_flag_keeps_row_and_validates(self):
         self.db.record_scan("012000161155", dict(self.SAMPLE), ["upcitemdb"], 2)
         self.assertEqual(self.db.get("012000161155")["discontinued"], 0)
@@ -1429,6 +1444,40 @@ class TestCategories(unittest.TestCase):
             self.assertEqual(reg.list_categories(),
                              list(inventory_db.DEFAULT_CATEGORIES))
 
+    def test_registry_rename_and_remove_any_category(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = inventory_db.CategoryRegistry(base_dir=tmp)
+            # Built-in defaults can be renamed like custom categories.
+            ok, msg = reg.rename("chips & crisps", "  chips   and crisps ")
+            self.assertTrue(ok, msg)
+            self.assertEqual(msg, "Chips and Crisps")
+            cats = reg.list_categories()
+            self.assertNotIn("Chips & Crisps", cats)
+            self.assertIn("Chips and Crisps", cats)
+            self.assertEqual(len(cats), 60)
+            self.assertEqual(CategoryRegistry := reg.list_categories(),
+                             sorted(CategoryRegistry, key=str.lower))
+            # Duplicate and unchanged names refused.
+            self.assertFalse(reg.rename("Chips and Crisps", "yogurt")[0])
+            self.assertFalse(reg.rename("Chips and Crisps", "chips and crisps")[0])
+            # Persisted.
+            reg2 = inventory_db.CategoryRegistry(base_dir=tmp)
+            self.assertIn("Chips and Crisps", reg2.list_categories())
+            # Delete a built-in; it does not reappear from defaults.
+            ok, msg = reg2.remove("yogurt")
+            self.assertTrue(ok, msg)
+            self.assertEqual(msg, "Yogurt")
+            cats2 = reg2.list_categories()
+            self.assertNotIn("Yogurt", cats2)
+            self.assertEqual(len(cats2), 59)
+            self.assertEqual(inventory_db.CategoryRegistry(base_dir=tmp)
+                             .list_categories(), cats2)
+            # Unknown/missing names fail cleanly.
+            self.assertFalse(reg2.remove("Does Not Exist")[0])
+            self.assertFalse(reg2.remove("  ")[0])
+            self.assertFalse(reg2.rename("", "New")[0])
+            self.assertFalse(reg2.rename("Does Not Exist", "New")[0])
+
     def test_resolve_preset_category(self):
         r = inventory_db.resolve_preset_category
         self.assertEqual(r("chips & crisps"), "Chips & Crisps")
@@ -1838,6 +1887,11 @@ class FakeCloud:
                 return self._add(payload or {})
             if method == "POST" and route == "/api/inventory/scan":
                 return self._scan(payload or {})
+            if route == "/api/inventory/categories":
+                if method == "PATCH":
+                    return self._rename_category(payload or {})
+                if method == "DELETE":
+                    return self._delete_category(payload or {})
             match = re.match(r"^/api/inventory/products/([^/]+)$", route)
             if match:
                 upc = urllib.parse.unquote(match.group(1))
@@ -1858,6 +1912,57 @@ class FakeCloud:
                 "inventory_categories": newer(self.categories),
                 "inventory_products": newer(self.products),
                 "expirations": []}
+
+    def _rename_category(self, payload: dict) -> dict:
+        old = str(payload.get("name") or "").strip()
+        new = str(payload.get("new_name") or "").strip()
+        old_row = next((c for c in self.categories.values()
+                        if str(c.get("name") or "").lower() == old.lower()
+                        and not int(c.get("deleted") or 0)), None)
+        used = [p for p in self.products.values()
+                if not int(p.get("deleted") or 0)
+                and str(p.get("category") or "").lower() == old.lower()]
+        if old_row is None and not used:
+            raise cloud_sync.CloudSyncError("Category not found.", 404)
+        updated = 0
+        for prod in used:
+            prod["category"] = new
+            prod["rev"] = self._next_rev()
+            prod["updated_at"] = self._now()
+            updated += 1
+        if old_row is not None:
+            old_row["deleted"] = 1
+            old_row["rev"] = self._next_rev()
+        else:
+            self.categories[old] = {"name": old, "deleted": 1,
+                                    "rev": self._next_rev()}
+        new_row = next((c for c in self.categories.values()
+                        if str(c.get("name") or "").lower() == new.lower()), None)
+        if new_row is not None:
+            new_row["name"] = new
+            new_row["deleted"] = 0
+            new_row["rev"] = self._next_rev()
+        else:
+            self.categories[new] = {"name": new, "deleted": 0,
+                                    "rev": self._next_rev()}
+        return {"ok": True, "old_name": old, "name": new, "updated": updated}
+
+    def _delete_category(self, payload: dict) -> dict:
+        name = str(payload.get("name") or "").strip()
+        used = sum(1 for p in self.products.values()
+                   if not int(p.get("deleted") or 0)
+                   and str(p.get("category") or "").lower() == name.lower())
+        if used:
+            raise cloud_sync.CloudSyncError(
+                f"{used} product(s) still use \"{name}\".", 409)
+        row = next((c for c in self.categories.values()
+                    if str(c.get("name") or "").lower() == name.lower()
+                    and not int(c.get("deleted") or 0)), None)
+        if row is None:
+            raise cloud_sync.CloudSyncError("Category not found.", 404)
+        row["deleted"] = 1
+        row["rev"] = self._next_rev()
+        return {"ok": True, "deleted": row["name"]}
 
     def _export(self) -> dict:
         dbs = sorted((d for d in self.databases.values()
@@ -2303,6 +2408,51 @@ class TestCloudAgent(CloudAgentTestCase):
             self.assertEqual(wrapped.get("111111111111")["discontinued"], 0)
         finally:
             wrapped.close()
+
+    def test_category_rename_and_remove_sync_with_cloud(self):
+        slug = "chips"
+        self.cloud.add_database(slug, "Chips", 0)
+        self.cloud.add_category("Snack")
+        local_a = self.seed_local("Chips", "111111111111", qty=2,
+                                  title="Linked Chips", category="Snack")
+        cloud_a = self.cloud.seed_from_local(slug, local_a)
+        agent = self.agent()
+        self.assertTrue(agent.tick()["ok"])
+        cats = inventory_db.CategoryRegistry(base_dir=self.registry.base_dir)
+        self.assertIn("Snack", cats.list_categories())
+        # Desktop category management renames the local registry + rows, then
+        # queues one cloud category rename op (not per-row product edits).
+        ok, new_name = cats.rename("Snack", "Crispy Snacks")
+        self.assertTrue(ok, new_name)
+        agent.enqueue_category_rename("Snack", new_name)
+        self.assertTrue(agent.tick()["ok"])
+        self.assertEqual(cloud_a["category"], "Crispy Snacks")
+        old_row = self.cloud.categories.get("Snack")
+        if old_row is None:
+            old_row = next(c for c in self.cloud.categories.values()
+                           if c["name"].lower() == "snack")
+        self.assertEqual(old_row["deleted"], 1)
+        new_row = next(c for c in self.cloud.categories.values()
+                       if c["name"].lower() == new_name.lower())
+        self.assertEqual(new_row["deleted"], 0)
+        self.assertEqual(agent.pending_ops(), [])
+        self.assertIn(new_name, cats.list_categories())
+        self.assertNotIn("Snack", cats.list_categories())
+        # Cloud tombstones remove categories from the desktop registry on pull.
+        self.cloud.categories["Legacy"] = {"name": "Legacy", "deleted": 0,
+                                           "rev": self.cloud._next_rev()}
+        self.assertTrue(agent.tick()["ok"])
+        self.assertIn("Legacy", cats.list_categories())
+        self.cloud.categories["Legacy"]["deleted"] = 1
+        self.cloud.categories["Legacy"]["rev"] = self.cloud._next_rev()
+        self.assertTrue(agent.tick()["ok"])
+        self.assertNotIn("Legacy", cats.list_categories())
+        # Delete refused while products still use the category.
+        agent.enqueue_category_delete(new_name)
+        res = agent.tick()
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["flush"]["warnings"], res["flush"])
+        self.assertEqual(new_row["deleted"], 0)
 
     def test_pending_scan_delta_not_double_counted_on_additive_push(self):
         slug = "chips"

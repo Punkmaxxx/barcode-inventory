@@ -630,17 +630,18 @@ class CategoryRegistry:
         for item in data:
             if isinstance(item, str) and item.strip():
                 out.append(re.sub(r"\s+", " ", item).strip())
-        return out or None
+        return out
 
     def list_categories(self) -> list[str]:
         saved = self._load()
-        cats = list(saved) if saved else list(DEFAULT_CATEGORIES)
-        seen = {c.lower() for c in cats}
-        for cat in DEFAULT_CATEGORIES:
-            if cat.lower() not in seen:
-                cats.append(cat)
-                seen.add(cat.lower())
+        cats = list(saved) if saved is not None else list(DEFAULT_CATEGORIES)
         return sorted(cats, key=str.lower)
+
+    def _save(self, cats: list[str]) -> None:
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(
+            json.dumps(sorted(cats, key=str.lower), indent=1, ensure_ascii=False),
+            encoding="utf-8")
 
     def add(self, name: str) -> tuple[bool, str]:
         """Add a new category to the shared preset list.
@@ -651,14 +652,47 @@ class CategoryRegistry:
         label = normalize_category_label(name)
         if not label:
             return False, "Enter a category name."
+        if len(label) > 80:
+            return False, "Category name is too long."
         existing = self.list_categories()
         if any(c.lower() == label.lower() for c in existing):
             return False, f"'{label}' is already a category."
-        self.base_dir.mkdir(parents=True, exist_ok=True)
-        cats = sorted(existing + [label], key=str.lower)
-        self.path.write_text(json.dumps(cats, indent=1, ensure_ascii=False),
-                             encoding="utf-8")
+        self._save(existing + [label])
         return True, label
+
+    def rename(self, old: str, new: str) -> tuple[bool, str]:
+        """Rename a category (case-insensitive match) in the shared list."""
+        lookup = normalize_category_label(old)
+        label = normalize_category_label(new)
+        if not lookup:
+            return False, "Select a category to rename."
+        if not label:
+            return False, "Enter a category name."
+        if len(label) > 80:
+            return False, "Category name is too long."
+        existing = self.list_categories()
+        current = next((c for c in existing if c.lower() == lookup.lower()), None)
+        if current is None:
+            return False, f"Category '{lookup}' was not found."
+        if any(c.lower() == label.lower() and c != current for c in existing):
+            return False, f"'{label}' is already a category."
+        if label == current:
+            return False, f"'{current}' already has that name."
+        updated = [label if c == current else c for c in existing]
+        self._save(updated)
+        return True, label
+
+    def remove(self, name: str) -> tuple[bool, str]:
+        """Delete a category (case-insensitive match) from the shared list."""
+        lookup = normalize_category_label(name)
+        if not lookup:
+            return False, "Select a category to delete."
+        existing = self.list_categories()
+        current = next((c for c in existing if c.lower() == lookup.lower()), None)
+        if current is None:
+            return False, f"Category '{lookup}' was not found."
+        self._save([c for c in existing if c != current])
+        return True, current
 
 
 # --------------------------------------------------------------------------
@@ -2046,6 +2080,23 @@ class InventoryDB:
                         before, after, changes,
                     )
             return after
+
+    def products_in_category(self, category: str) -> list[dict]:
+        """All product rows whose category matches case-insensitively."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM products WHERE lower(category) = lower(?) "
+                "ORDER BY upc", (category or "",)).fetchall()
+        return [dict(r) for r in rows]
+
+    def category_counts(self) -> dict[str, int]:
+        """Product counts per non-empty category (case preserved from rows)."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT category, COUNT(*) AS count FROM products "
+                "WHERE COALESCE(category, '') <> '' GROUP BY category"
+            ).fetchall()
+        return {str(r["category"]): int(r["count"] or 0) for r in rows}
 
     # -- reads ------------------------------------------------------------
     def get(self, code: str) -> dict | None:

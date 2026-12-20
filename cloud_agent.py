@@ -513,6 +513,30 @@ class CloudAgent:
             self._emit_status()
             return op
 
+    def enqueue_category_rename(self, old_name: str, new_name: str) -> dict:
+        """Queue a cloud-wide category rename (products + category list)."""
+        with self.lock:
+            op = self._new_op(
+                "category-rename", "PATCH", "/api/inventory/categories",
+                {"name": old_name, "new_name": new_name, "ensure": True}, "", "")
+            self._outbox.append(op)
+            self._save_outbox_locked()
+            self._wake_worker()
+            self._emit_status()
+            return op
+
+    def enqueue_category_delete(self, name: str) -> dict:
+        """Queue a cloud-wide category delete (refused if still in use)."""
+        with self.lock:
+            op = self._new_op(
+                "category-delete", "DELETE", "/api/inventory/categories",
+                {"name": name, "ensure": True}, "", "")
+            self._outbox.append(op)
+            self._save_outbox_locked()
+            self._wake_worker()
+            self._emit_status()
+            return op
+
     def _drop_ops(self, op_ids) -> int:
         ids = {str(x) for x in op_ids if x}
         if not ids:
@@ -549,7 +573,8 @@ class CloudAgent:
             "rev": since, "products_added": 0, "products_updated": 0,
             "products_deleted": 0, "products_linked": 0,
             "databases_added": 0, "categories_added": 0,
-            "changed_slugs": [], "product_rows": res.get("inventory_products") or [],
+            "categories_removed": 0, "changed_slugs": [],
+            "product_rows": res.get("inventory_products") or [],
         }
         rows = res.get("inventory_products") or []
         with self.lock:
@@ -578,7 +603,7 @@ class CloudAgent:
                     summary["databases_added"] += 1
                     changed.add(slug)
 
-            # Categories: add cloud categories that are missing locally.
+            # Categories: add missing, remove tombstoned, and pick up renames.
             cat_reg = CategoryRegistry(base_dir=self.registry.base_dir)
             local_lower = {c.lower() for c in cat_reg.list_categories()}
             for row in res.get("inventory_categories") or []:
@@ -588,6 +613,11 @@ class CloudAgent:
                 if int(row.get("deleted") or 0):
                     cloud_cats = {c for c in cloud_cats
                                   if c.lower() != name.lower()}
+                    if name.lower() in local_lower:
+                        ok, _msg = cat_reg.remove(name)
+                        if ok:
+                            summary["categories_removed"] += 1
+                            local_lower.discard(name.lower())
                     continue
                 cloud_cats = {c for c in cloud_cats
                               if c.lower() != name.lower()} | {name}
@@ -1042,8 +1072,10 @@ class CloudAgent:
                             f"Cloud conflict for {op.get('upc')}: kept existing "
                             f"{labels} (changed by {who}); {op.get('kind')} skipped")
                 else:
+                    target = (op.get("upc")
+                              or (op.get("body") or {}).get("name") or "")
                     summary["warnings"].append(
-                        f"Cloud conflict for {op.get('kind')} {op.get('upc')} — "
+                        f"Cloud conflict for {op.get('kind')} {target} — "
                         f"skipped: {exc}")
             except cloud_sync.CloudSyncError as exc:
                 status = int(getattr(exc, "status", 0) or 0)
@@ -1067,15 +1099,21 @@ class CloudAgent:
                                 f"Cloud database '{slug}' is missing or "
                                 f"deleted — scan of {op.get('upc')} not synced")
                     else:
+                        target = (op.get("upc")
+                                  or (op.get("body") or {}).get("name") or "")
+                        label = "Cloud category" if str(kind).startswith("category") \
+                            else f"Cloud product {slug}/{op.get('upc')}"
                         summary["warnings"].append(
-                            f"Cloud product {slug}/{op.get('upc')} is missing "
-                            f"or deleted — {kind} not synced")
+                            f"{label} {target} is missing or deleted — "
+                            f"{kind} not synced")
                 elif 400 <= status < 500:
                     drop = True
                     summary["dropped"] += 1
+                    target = (op.get("upc")
+                              or (op.get("body") or {}).get("name") or "")
                     summary["warnings"].append(
                         f"Cloud rejected {op.get('kind')} for "
-                        f"{op.get('upc')}: {exc}")
+                        f"{target}: {exc}")
                 else:
                     summary["network_error"] = True
                     summary["errors"].append(str(exc))

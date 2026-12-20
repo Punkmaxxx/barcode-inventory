@@ -1921,8 +1921,15 @@ class ScannerApp:
         self.undo_btn.pack(side="left", padx=(0, 4))
         self.undo_btn.bind("<Enter>", lambda e: self.undo_btn.configure(bg=MAC["separator"]))
         self.undo_btn.bind("<Leave>", lambda e: self.undo_btn.configure(bg=MAC["card"]))
+        self.bulk_cat_btn = tk.Button(
+            self.audit_row, text="Bulk category…", command=self._bulk_category_selected,
+            font=MAC["font"] + (11,), bg=MAC["card"], fg=MAC["text"],
+            relief="flat", borderwidth=0, padx=10, pady=2, cursor="hand2")
+        self.bulk_cat_btn.pack(side="left", padx=(0, 4))
+        self.bulk_cat_btn.bind("<Enter>", lambda e: self.bulk_cat_btn.configure(bg=MAC["separator"]))
+        self.bulk_cat_btn.bind("<Leave>", lambda e: self.bulk_cat_btn.configure(bg=MAC["card"]))
         tk.Label(self.audit_row,
-                 text="Audit catalog: green = new, orange = unscanned · Anomalies lists both",
+                 text="Green = new · orange = unscanned",
                  font=MAC["font"] + (10,), fg=MAC["tertiary"],
                  bg=MAC["bg"]).pack(side="left", padx=(8, 0))
 
@@ -1982,6 +1989,17 @@ class ScannerApp:
         self.add_cat_btn.bind("<Enter>", lambda e: self.add_cat_btn.configure(
             bg=MAC["separator"]))
         self.add_cat_btn.bind("<Leave>", lambda e: self.add_cat_btn.configure(
+            bg=MAC["card"]))
+        self.manage_cat_btn = tk.Button(search_row, text="Manage categories…",
+                                        command=self._manage_categories_ui,
+                                        font=MAC["font"] + (11,),
+                                        bg=MAC["card"], fg=MAC["text"],
+                                        relief="flat", borderwidth=0,
+                                        padx=10, pady=2, cursor="hand2")
+        self.manage_cat_btn.pack(side="right", padx=(0, 4))
+        self.manage_cat_btn.bind("<Enter>", lambda e: self.manage_cat_btn.configure(
+            bg=MAC["separator"]))
+        self.manage_cat_btn.bind("<Leave>", lambda e: self.manage_cat_btn.configure(
             bg=MAC["card"]))
 
         # ── Quick category edit row ──
@@ -2387,13 +2405,462 @@ class ScannerApp:
         return True
 
     def _apply_category_from_table(self, event=None) -> None:
-        code = self._selected_code()
-        if not code:
+        codes = self._selected_codes()
+        if not codes:
             self._log("Select a product row first.")
             return
         chosen = self.table_cat_var.get()
         category = "" if chosen == NO_CATEGORY_LABEL else chosen
-        self._set_category_for_code(code, category)
+        self._set_category_for_codes(codes, category)
+
+    def _set_category_for_codes(self, codes: list[str], category: str) -> int:
+        """Validate + save a category for one or more selected rows."""
+        if category:
+            match = next((c for c in self.category_reg.list_categories()
+                          if c.lower() == category.lower()), None)
+            if match is None:
+                self._log(f"Invalid category {category!r}; not saved")
+                self._on_tree_selection()
+                return 0
+            category = match
+        changed = 0
+        failures: list[tuple[str, str]] = []
+        for code in codes:
+            row = self.db.get(code)
+            if not row:
+                continue
+            if (row.get("category") or "") == category:
+                continue
+            try:
+                self.db.update_fields(code, {"category": category})
+                changed += 1
+            except Exception as exc:
+                failures.append((code, str(exc)))
+        shown = category or "(no category)"
+        if changed and len(codes) == 1:
+            self._log(f"{codes[0]}: category set to {shown}")
+        elif changed:
+            noun = "product" if changed == 1 else "products"
+            self._log(f"Category set to {shown} for {changed} selected {noun}.")
+        elif len(codes) == 1:
+            self._log(f"{codes[0]}: already {shown}.")
+        if failures:
+            detail = ", ".join(f"{c} ({r})" for c, r in failures[:6])
+            self._log(f"Category update failed for {len(failures)} product(s): {detail}")
+        self._refresh_keep_selection(codes, prefer=codes[0] if codes else None)
+        return changed
+
+    def _set_category_for_code(self, code: str, category: str) -> bool:
+        """Validate + save a category for one row (shared by picker and inline cell)."""
+        return bool(self._set_category_for_codes([code], category))
+
+    def _refresh_keep_selection(self, codes: list[str], prefer: str | None = None) -> None:
+        self.refresh_list(prefer_code=prefer or (codes[0] if codes else None))
+        if len(codes) > 1:
+            still = [code for code in codes if self.tree.exists(code)]
+            if still:
+                self.tree.selection_set(still)
+                self.tree.focus(still[0])
+                self._on_tree_selection()
+        elif codes and self.tree.exists(codes[0]):
+            self.tree.selection_set(codes[0])
+            self.tree.focus(codes[0])
+            self._on_tree_selection()
+
+    def _bulk_category_selected(self) -> None:
+        codes = self._selected_codes()
+        if not codes:
+            self._log("Select at least one product row first.")
+            return
+        values = [NO_CATEGORY_LABEL] + list(self.category_reg.list_categories())
+        rows = [self.db.get(code) for code in codes]
+        for row in rows:
+            cat = (row or {}).get("category") or ""
+            if cat and cat not in values:
+                values.append(cat)
+        first_cat = ((rows[0] or {}).get("category") or "") if rows else ""
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Bulk category change")
+        dialog.configure(bg=MAC["card"])
+        dialog.geometry("500x235")
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        noun = "product" if len(codes) == 1 else "products"
+        tk.Label(dialog,
+                 text=f"Change category for {len(codes)} selected {noun}:",
+                 font=MAC["font"] + (12,), fg=MAC["text"], bg=MAC["card"],
+                 anchor="w").pack(fill="x", padx=20, pady=(18, 6))
+        var = tk.StringVar(value=first_cat if first_cat else NO_CATEGORY_LABEL)
+        combo = ttk.Combobox(dialog, textvariable=var, values=values,
+                             state="readonly", width=40,
+                             font=MAC["font"] + (11,))
+        combo.pack(fill="x", padx=20, pady=4)
+        preview = ", ".join(codes[:6]) + (" …" if len(codes) > 6 else "")
+        tk.Label(dialog, text=f"Selected: {preview}",
+                 font=MAC["font"] + (10,), fg=MAC["tertiary"], bg=MAC["card"],
+                 anchor="w").pack(fill="x", padx=20, pady=(4, 0))
+        tk.Label(dialog,
+                 text="Applies to every selected product and is recorded as an edit for each row.",
+                 font=MAC["font"] + (10,), fg=MAC["tertiary"], bg=MAC["card"],
+                 anchor="w", wraplength=460).pack(fill="x", padx=20, pady=(2, 0))
+
+        def apply() -> None:
+            chosen = var.get()
+            category = "" if chosen == NO_CATEGORY_LABEL else chosen
+            dialog.destroy()
+            self._set_category_for_codes(codes, category)
+
+        btn_row = tk.Frame(dialog, bg=MAC["card"])
+        btn_row.pack(fill="x", padx=20, pady=(14, 0))
+        apply_btn = tk.Button(btn_row, text="Apply to selected", command=apply,
+                              font=MAC["font"] + (11,), bg=MAC["accent"], fg="white",
+                              relief="flat", borderwidth=0, padx=12, pady=4,
+                              cursor="hand2")
+        apply_btn.pack(side="right")
+        apply_btn.bind("<Enter>", lambda e: apply_btn.configure(bg=MAC["accent_hover"]))
+        apply_btn.bind("<Leave>", lambda e: apply_btn.configure(bg=MAC["accent"]))
+        cancel_btn = tk.Button(btn_row, text="Cancel", command=dialog.destroy,
+                               font=MAC["font"] + (11,), bg=MAC["card"],
+                               fg=MAC["secondary"], relief="flat", borderwidth=0,
+                               padx=12, pady=4, cursor="hand2")
+        cancel_btn.pack(side="right", padx=(0, 6))
+        cancel_btn.bind("<Enter>", lambda e: cancel_btn.configure(bg=MAC["separator"]))
+        cancel_btn.bind("<Leave>", lambda e: cancel_btn.configure(bg=MAC["card"]))
+        combo.bind("<Return>", lambda e: apply())
+        dialog.bind("<Escape>", lambda e: dialog.destroy())
+        dialog.after(30, combo.focus_set)
+
+    # ------------------------------------------------------------------
+    # Category management (rename / delete)
+    # ------------------------------------------------------------------
+    def _local_category_usage_counts(self) -> tuple[dict[str, int], list[str]]:
+        """Product counts per category across every local labeled DB."""
+        totals: dict[str, int] = {}
+        details: list[str] = []
+        current_slug = self._current_slug()
+        for label in self.registry.list_labels():
+            try:
+                if slugify(label) == current_slug:
+                    db = self.db
+                    close = False
+                else:
+                    db = self.registry.open(label)
+                    close = True
+                try:
+                    counts = db.category_counts()
+                finally:
+                    if close:
+                        db.close()
+            except Exception:
+                continue
+            total_here = sum(counts.values())
+            if total_here:
+                details.append(f"{label}: {total_here}")
+            for cat, count in counts.items():
+                key = cat.strip().lower()
+                if key:
+                    totals[key] = totals.get(key, 0) + int(count)
+        return totals, details
+
+    def rename_category(self, old: str, new: str) -> tuple[bool, str]:
+        if self.live_mode:
+            return False, ("Unavailable in Live Mode — category management stays local; "
+                           "exit Live Mode or use the web app.")
+        totals, _details = self._local_category_usage_counts()
+        old_lower = old.strip().lower()
+        orphan_used = totals.get(old_lower, 0) > 0
+        reg_ok, message = self.category_reg.rename(old, new)
+        if not reg_ok:
+            # A category found only on imported product rows may be missing
+            # from the shared registry; allow renaming it by registering the
+            # new label and moving those rows.
+            if orphan_used and "not found" in message.lower():
+                add_ok, added = self.category_reg.add(new)
+                if not add_ok:
+                    return False, added
+                new_label = added
+            else:
+                return False, message
+        else:
+            new_label = message
+        updated = 0
+        per_db: list[str] = []
+        current_slug = self._current_slug()
+        for label in self.registry.list_labels():
+            try:
+                if slugify(label) == current_slug and not self.live_mode:
+                    db = self.db
+                    close = False
+                else:
+                    db = self.registry.open(label)
+                    close = True
+                try:
+                    rows = db.products_in_category(old_lower)
+                    changed_here = 0
+                    for row in rows:
+                        code = row["upc"]
+                        try:
+                            # Base-class call: cloud propagation is a single
+                            # category-rename op queued below, not N row edits.
+                            InventoryDB.update_fields(db, code, {"category": new_label})
+                            changed_here += 1
+                        except Exception as exc:
+                            self._log(f"{code}: category rename failed: {exc}")
+                    if changed_here:
+                        updated += changed_here
+                        per_db.append(f"{label}: {changed_here}")
+                finally:
+                    if close:
+                        db.close()
+            except Exception as exc:
+                self._log(f"Category rename skipped database '{label}': {exc}")
+        if self.cloud_agent is not None:
+            try:
+                # Always propagate: an unused custom/default category may
+                # still have a cloud row that other clients should rename/remove.
+                self.cloud_agent.enqueue_category_rename(old, new_label)
+            except Exception as exc:
+                self._log(f"Queued cloud category rename failed: {exc}")
+        msg = f"Renamed category '{old}' to '{new_label}'"
+        if updated:
+            msg += f" ({updated} product(s) updated — " + ", ".join(per_db) + ")."
+        else:
+            msg += " (no products used it)."
+        self._refresh_table_category_choices()
+        self.refresh_list()
+        self._on_tree_selection()
+        self._log(msg)
+        return True, msg
+
+    def delete_category(self, name: str) -> tuple[bool, str]:
+        if self.live_mode:
+            return False, ("Unavailable in Live Mode — category management stays local; "
+                           "exit Live Mode or use the web app.")
+        totals, details = self._local_category_usage_counts()
+        used = totals.get(name.strip().lower(), 0)
+        if used:
+            detail = ", ".join(details)
+            msg = (f"Cannot delete '{name}': {used} product(s) still use it"
+                   + (f" ({detail})" if detail else "")
+                   + ". Reassign them first with Bulk category…")
+            self._log(msg)
+            return False, msg
+        ok, removed = self.category_reg.remove(name)
+        if not ok:
+            return False, removed
+        if self.cloud_agent is not None:
+            try:
+                self.cloud_agent.enqueue_category_delete(removed)
+            except Exception as exc:
+                self._log(f"Queued cloud category delete failed: {exc}")
+        msg = f"Deleted category '{removed}'."
+        self._refresh_table_category_choices()
+        self.refresh_list()
+        self._on_tree_selection()
+        self._log(msg)
+        return True, msg
+
+    def _ask_text(self, parent, title: str, prompt: str,
+                  initial: str = "") -> str | None:
+        dialog = tk.Toplevel(parent)
+        dialog.title(title)
+        dialog.configure(bg=MAC["card"])
+        dialog.geometry("440x190")
+        dialog.resizable(False, False)
+        dialog.transient(parent)
+        tk.Label(dialog, text=prompt, font=MAC["font"] + (12,),
+                 fg=MAC["text"], bg=MAC["card"], anchor="w",
+                 wraplength=400, justify="left").pack(fill="x", padx=20, pady=(18, 6))
+        entry = tk.Entry(dialog, font=MAC["font"] + (12,),
+                         relief="solid", borderwidth=1)
+        entry.insert(0, initial)
+        entry.select_range(0, "end")
+        entry.pack(fill="x", padx=20, pady=4)
+        result: dict = {"value": None}
+
+        def submit(event=None):
+            result["value"] = entry.get()
+            dialog.destroy()
+
+        def cancel(event=None):
+            result["value"] = None
+            dialog.destroy()
+
+        btns = tk.Frame(dialog, bg=MAC["card"])
+        btns.pack(fill="x", padx=20, pady=(12, 0))
+        ok_btn = tk.Button(btns, text="Rename", command=submit,
+                           font=MAC["font"] + (11,), bg=MAC["accent"], fg="white",
+                           relief="flat", borderwidth=0, padx=12, pady=4,
+                           cursor="hand2")
+        ok_btn.pack(side="right")
+        cancel_btn = tk.Button(btns, text="Cancel", command=cancel,
+                               font=MAC["font"] + (11,), bg=MAC["card"],
+                               fg=MAC["secondary"], relief="flat", borderwidth=0,
+                               padx=12, pady=4, cursor="hand2")
+        cancel_btn.pack(side="right", padx=(0, 6))
+        entry.bind("<Return>", submit)
+        dialog.bind("<Escape>", cancel)
+        dialog.after(30, entry.focus_set)
+        dialog.wait_window()
+        return result["value"]
+
+    def _manage_categories_ui(self) -> None:
+        if self.live_mode:
+            self._log("Unavailable in Live Mode — database/category management stays local; "
+                      "exit Live Mode or use the web app.")
+            return
+        existing = getattr(self, "_cat_manage_dialog", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.lift()
+                    existing.focus_set()
+                    return
+            except tk.TclError:
+                pass
+        dialog = tk.Toplevel(self.root)
+        self._cat_manage_dialog = dialog
+        dialog.title("Manage categories")
+        dialog.configure(bg=MAC["card"])
+        dialog.geometry("600x480")
+        dialog.resizable(True, True)
+        dialog.transient(self.root)
+
+        tk.Label(dialog, text="Manage categories",
+                 font=MAC["font"] + (14, "bold"), fg=MAC["text"],
+                 bg=MAC["card"], anchor="w").pack(fill="x", padx=18, pady=(14, 2))
+        tk.Label(dialog,
+                 text=("Rename moves every product in all local databases to the new name "
+                       "(synced to the cloud). Delete is refused while any product still uses "
+                       "the category — bulk-change those products first."),
+                 font=MAC["font"] + (10,), fg=MAC["tertiary"], bg=MAC["card"],
+                 anchor="w", wraplength=560, justify="left").pack(fill="x", padx=18, pady=(0, 8))
+
+        tree_frame = tk.Frame(dialog, bg=MAC["card"])
+        tree_frame.pack(fill="both", expand=True, padx=18, pady=(4, 0))
+        tree = ttk.Treeview(tree_frame, columns=("category", "used"),
+                            show="headings", selectmode="browse")
+        tree.heading("category", text="Category")
+        tree.heading("used", text="Products using it")
+        tree.column("category", width=400, anchor="w")
+        tree.column("used", width=130, anchor="center", stretch=False)
+        yscroll = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=yscroll.set)
+        tree.pack(side="left", fill="both", expand=True)
+        yscroll.pack(side="right", fill="y")
+
+        status_var = tk.StringVar(value="")
+        status_label = tk.Label(dialog, textvariable=status_var,
+                                font=MAC["font"] + (11,), fg=MAC["secondary"],
+                                bg=MAC["card"], anchor="w", wraplength=560,
+                                justify="left")
+        status_label.pack(fill="x", padx=18, pady=(8, 4))
+
+        def refresh_tree(keep: str | None = None) -> None:
+            for iid in tree.get_children():
+                tree.delete(iid)
+            totals, _details = self._local_category_usage_counts()
+            names = list(self.category_reg.list_categories())
+            seen = {n.lower() for n in names}
+            # Include category names present on product rows but missing from
+            # the registry so they can be renamed/cleaned up too.
+            current_slug = self._current_slug()
+            for label in self.registry.list_labels():
+                try:
+                    if slugify(label) == current_slug and not self.live_mode:
+                        db = self.db
+                        close = False
+                    else:
+                        db = self.registry.open(label)
+                        close = True
+                    try:
+                        counts = db.category_counts()
+                    finally:
+                        if close:
+                            db.close()
+                except Exception:
+                    continue
+                for cat in counts:
+                    if cat and cat.lower() not in seen:
+                        names.append(cat)
+                        seen.add(cat.lower())
+            for name in sorted(names, key=str.lower):
+                count = totals.get(name.strip().lower(), 0)
+                tree.insert("", "end", iid=f"cat-{len(tree.get_children())}",
+                            values=(name, count))
+            if keep:
+                for iid in tree.get_children():
+                    vals = tree.item(iid, "values")
+                    if vals and str(vals[0]).lower() == keep.lower():
+                        tree.selection_set(iid)
+                        tree.see(iid)
+                        break
+            else:
+                children = tree.get_children()
+                if children:
+                    tree.selection_set(children[0])
+            status_var.set(f"{len(names)} categories. Select one, then Rename or Delete.")
+
+        def selected_name() -> str | None:
+            selection = tree.selection()
+            if not selection:
+                return None
+            vals = tree.item(selection[0], "values")
+            return str(vals[0]) if vals else None
+
+        def do_rename(event=None) -> None:
+            old = selected_name()
+            if not old:
+                status_var.set("Select a category first.")
+                status_label.configure(fg=MAC["orange"])
+                return
+            new = self._ask_text(dialog, "Rename category",
+                                 f"Rename '{old}' to:", initial=old)
+            if new is None or not new.strip() or new.strip() == old:
+                return
+            ok, msg = self.rename_category(old, new.strip())
+            status_var.set(msg)
+            status_label.configure(fg=(MAC["green"] if ok else MAC["red"]))
+            refresh_tree(keep=new.strip() if ok else old)
+
+        def do_delete(event=None) -> None:
+            old = selected_name()
+            if not old:
+                status_var.set("Select a category first.")
+                status_label.configure(fg=MAC["orange"])
+                return
+            if not messagebox.askyesno(
+                    "Delete category",
+                    f"Delete category '{old}'?\n\n"
+                    "Deletion is refused while any product still uses it.",
+                    parent=dialog):
+                return
+            ok, msg = self.delete_category(old)
+            status_var.set(msg)
+            status_label.configure(fg=(MAC["green"] if ok else MAC["red"]))
+            refresh_tree(keep=None if not ok else None)
+
+        btns = tk.Frame(dialog, bg=MAC["card"])
+        btns.pack(fill="x", padx=18, pady=(4, 14))
+        rename_btn = tk.Button(btns, text="Rename selected…", command=do_rename,
+                               font=MAC["font"] + (11,), bg=MAC["accent"], fg="white",
+                               relief="flat", borderwidth=0, padx=12, pady=4,
+                               cursor="hand2")
+        rename_btn.pack(side="left")
+        del_btn = tk.Button(btns, text="Delete selected", command=do_delete,
+                            font=MAC["font"] + (11,), bg=MAC["card"], fg=MAC["red"],
+                            relief="flat", borderwidth=0, padx=12, pady=4,
+                            cursor="hand2")
+        del_btn.pack(side="left", padx=(8, 0))
+        close_btn = tk.Button(btns, text="Close", command=dialog.destroy,
+                              font=MAC["font"] + (11,), bg=MAC["card"],
+                              fg=MAC["text"], relief="flat", borderwidth=0,
+                              padx=12, pady=4, cursor="hand2")
+        close_btn.pack(side="right")
+        tree.bind("<Double-Button-1>", do_rename)
+        dialog.bind("<Escape>", lambda e: dialog.destroy())
+        refresh_tree()
+        dialog.after(30, tree.focus_set)
 
     def _open_inline_category_editor(self, code: str) -> None:
         """Overlay a category dropdown on the category cell of a row."""
@@ -3385,7 +3852,8 @@ class ScannerApp:
             self._update_window_title()
             self.refresh_list()
             self._update_queue_status()
-            for btn in (self.new_db_btn, self.edit_db_btn, self.sync_btn, self.add_cat_btn):
+            for btn in (self.new_db_btn, self.edit_db_btn, self.sync_btn,
+                        self.add_cat_btn, self.manage_cat_btn):
                 try:
                     btn.configure(state="disabled")
                 except Exception:
@@ -3430,7 +3898,8 @@ class ScannerApp:
             self._update_window_title()
             self.refresh_list()
             self._update_queue_status()
-            for btn in (self.new_db_btn, self.edit_db_btn, self.sync_btn, self.add_cat_btn):
+            for btn in (self.new_db_btn, self.edit_db_btn, self.sync_btn,
+                        self.add_cat_btn, self.manage_cat_btn):
                 try:
                     btn.configure(state="normal")
                 except Exception:
@@ -3984,15 +4453,46 @@ class ScannerApp:
     # Selected-row actions
     # ------------------------------------------------------------------
     def _adjust_qty(self, delta: int) -> None:
-        code = self._selected_code()
-        if not code:
+        codes = self._selected_codes()
+        if not codes:
             self._log("Select a product row first.")
             return
-        row = self.db.get(code)
-        new_qty = max(0, (row["quantity_on_hand"] if row else 0) + delta)
-        self.db.set_quantity(code, new_qty)
-        self._log(f"{code}: quantity set to {new_qty}")
-        self.refresh_list(prefer_code=code)
+        if len(codes) == 1:
+            code = codes[0]
+            row = self.db.get(code)
+            new_qty = max(0, (row["quantity_on_hand"] if row else 0) + delta)
+            self.db.set_quantity(code, new_qty)
+            self._log(f"{code}: quantity set to {new_qty}")
+            self.refresh_list(prefer_code=code)
+            return
+        updated = 0
+        skipped = 0
+        failures: list[tuple[str, str]] = []
+        for code in codes:
+            row = self.db.get(code)
+            if not row:
+                continue
+            old_qty = int(row.get("quantity_on_hand") or 0)
+            new_qty = max(0, old_qty + delta)
+            if new_qty == old_qty:
+                skipped += 1
+                continue
+            try:
+                self.db.set_quantity(code, new_qty)
+                updated += 1
+            except Exception as exc:
+                failures.append((code, str(exc)))
+        label = "+1" if delta > 0 else "−1"
+        if updated:
+            noun = "product" if updated == 1 else "products"
+            extra = f" ({skipped} already at 0)" if skipped else ""
+            self._log(f"Adjusted quantity ({label}) for {updated} selected {noun}{extra}.")
+        elif skipped:
+            self._log(f"No quantity changes — {skipped} selected product(s) already at 0.")
+        if failures:
+            detail = ", ".join(f"{c} ({r})" for c, r in failures[:6])
+            self._log(f"Quantity update failed for {len(failures)} product(s): {detail}")
+        self._refresh_keep_selection(codes, prefer=codes[0] if codes else None)
 
     def _delete_selected(self) -> None:
         codes = self._selected_codes()

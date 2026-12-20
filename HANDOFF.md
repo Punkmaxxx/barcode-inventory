@@ -21,10 +21,34 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
-- `python3 -m unittest test_inventory`: **121/121 tests pass** (and clean under
+- `python3 -m unittest test_inventory`: **124/124 tests pass** (and clean under
   `-W error::ResourceWarning` since 2026-12-18, after closing unclosed
   `HTTPError` response bodies in the provider 404 paths, `lookup_chain`'s
   exception handler, and `cloud_sync.py` HTTP errors).
+- **Bulk actions + category management (2026-12-19)** — all multi-select
+  actions now apply to the whole selection: `+1 Qty`/`−1 Qty`
+  (`_adjust_qty`), quick category dropdown (`_set_category_for_codes`), quick
+  discontinued checkbox, delete and re-lookup. New **Bulk category…** button
+  on the audit row opens a picker that assigns one category to every selected
+  row (history recorded per row, selection preserved). New **Manage
+  categories…** search-row dialog lists every registry + orphan category with
+  cross-database product counts and supports rename/delete: rename updates all
+  products in every local DB (base-class `InventoryDB.update_fields` so cloud
+  propagation is one category op, not row floods) and handles orphan categories
+  by registering the new label; delete refuses while products still use the
+  category and otherwise removes it. `CategoryRegistry._load`/`list_categories`
+  now treat `categories.json` as authoritative (built-in defaults can be
+  renamed/deleted without reappearing), with `rename()`/`remove()` methods;
+  `InventoryDB.products_in_category()`/`category_counts()` helpers added.
+  `CloudAgent.enqueue_category_rename()`/`enqueue_category_delete()` queue
+  `PATCH`/`DELETE /api/inventory/categories` ops with `ensure:true`; cloud
+  pull applies category tombstones (removes local registry entries) as well as
+  new categories. Web `/inventory/` got the matching endpoints and UI
+  (`Bulk category…`, `+1 Qty`, `−1 Qty`, `Manage categories…`, including
+  optional discontinued change on bulk category apply). Tests: **124/124**;
+  desktop Xvfb GUI verification covered bulk qty, quick + bulk category
+  dialogs, manage-categories dialog, cross-DB rename, delete refusal/removal,
+  and audit-row fit (928px ≤ 1060px window).
 - **Field feedback fixes (2026-12-19)** — desktop Barcode Inventory now has
   explicit extended multi-select with **⌫ Delete** removing every selected row
   in one action (confirmation shows the count; recent deletions remain
@@ -543,7 +567,8 @@ python3 -m unittest test_inventory -v                # tests
   `wait_window` dialog — drive it with `root.after` polling for the
   Toplevel by title. `_save_product` refuses categories not in the
   registry list. For main-table curation there are two paths sharing
-  `_set_category_for_code()`: the `Category for selected product`
+  `_set_category_for_code()` (now delegating to `_set_category_for_codes()` so
+  all selected rows get the category): the `Category for selected product`
   Combobox (`table_cat_combo`, kept in sync by `_on_tree_selection()` on
   `<<TreeviewSelect>>` / `refresh_list()`) and clicking a Category cell
   (`#4` from `identify_column`) to overlay an inline Combobox via

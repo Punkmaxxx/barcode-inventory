@@ -13,7 +13,8 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
 - **Product lookup** from Open Food Facts, UPCitemdb, OpenGtinDB and Open Library; unknown items are saved and queued for re-lookup.
 - **Labeled SQLite databases** — one per aisle/section, with a persistent per-database FIFO lookup queue.
 - **Current product fields** — Vendor, SRP, Cost, Shelf stock, Back stock and a **Discontinued / no longer available** flag on the edit form and main table (kept in the database for reference; legacy fields auto-migrate with a backup).
-- **Multi-select delete** — select rows with Ctrl/Shift and **⌫ Delete** removes all selected products in one action (confirmation shows the count; recent deletions remain individually undoable).
+- **Multi-select bulk actions** — select several rows with Ctrl/Shift or checkbox clicks; **⌫ Delete**, **↻ Re-lookup**, **+1 Qty** and **−1 Qty** apply to every selected product, and **Bulk category…** on the audit (second) row opens a category dialogue for the whole selection. The quick category dropdown and the Discontinued checkbox also apply to all selected rows. Each row change is recorded individually in Undo history. Confirmation previews the count for destructive deletes; recent deletions remain restorable.
+- **Manage categories…** — a search-row dialogue lists every preset/custom category with cross-database usage counts. Rename moves all products in every local database to the new name (including orphan categories present only on imported rows) and queues one cloud `category-rename` op; delete is refused while any product still uses the category (reassign with **Bulk category…** first) and otherwise queues `category-delete`. Saved `databases/categories.json` is authoritative, so renamed/deleted built-in defaults stay changed, and cloud category tombstones update other desktops' registries during sync.
 - **Undo changes… (per-user recent edits)** — opens a query window listing
   the last 4 edits by the current desktop user in the current database
   (`edit_history` table in each SQLite file; keyed by OS login unless
@@ -29,7 +30,7 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
   that undo is local-mode only (use the web app's Undo changes… there).
 - **Stock recount warning** whenever shelf stock + back stock does not equal quantity on hand.
 - **Audit catalog** with green new-item and amber missed-item highlights, plus an **Anomalies** popup showing only those items; **Audit inventory** for units-on-hand counts.
-- **Multi-select, bulk re-lookup, quick category curation, CSV/JSON export** and search.
+- **Multi-select, bulk re-lookup, bulk +1/−1 quantity, bulk category changes, category rename/delete, quick category curation, CSV/JSON export** and search.
 - **Audit-hardened I/O** — quantity bounds (max 100,000,000), http(s)-only product image links, formula-neutralized CSV exports, and shelf/back stock kept in sync when setting quantities.
 - **Undo changes…** — a per-user query window lists the last 4 edits in the current aisle database (scans, quantity/field edits, deletes) for selective undo; newer edits to the same field block stale undos with a clear conflict message, and undoing a delete queues an explicit cloud restore so restored products come back on other devices too.
 - **Sync Data / Live Mode / background cloud sync** against the shared multi-user D1 inventory at `spoiled-rotten.date/inventory/`.
@@ -73,7 +74,11 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
 - **Quick category curation from the table** — click any Category cell in
   the main table (or use the “Category for selected product” dropdown) to
   pick or clear a preset category and save immediately, without opening the
-  product-details window.
+  product-details window. The dropdown applies the chosen category to every
+  selected row; for a brand-wide change select all matching rows and use
+  **Bulk category…** on the audit row (opens a category picker for the whole
+  selection) or **Manage categories…** to rename the category itself across
+  all local databases.
 - **Audit catalog mode (toolbar toggle)** — curate a database against the
   physical aisle: scanning a UPC already present in the current database is
   ignored completely (no quantity change, no lookup); an unseen UPC is added
@@ -305,8 +310,15 @@ pick from the dropdown (the details dialog refuses non-preset values on
 save). Need a new category? Use **＋ Add category** next to the Search box:
 it amends the shared category list (`databases/categories.json`) which feeds
 every database's dropdown; names are normalized (Title Case, collapsed
-spacing) and duplicates are refused. The existing Chips database was remapped
-to presets — `Chips & Crisps` (106), `Popcorn, Puffs & Pretzels` (38),
+spacing) and duplicates are refused. **Manage categories…** lists every
+registry + orphan category with usage counts across local databases and lets
+you rename or delete it: rename updates all products using that name (and
+queues one cloud `category-rename` op); delete is refused while any product
+still uses it, so reassign those products first with **Bulk category…**.
+Renamed/deleted built-in defaults stay changed because the saved category
+list is now authoritative; cloud category tombstones update other desktops'
+registries during sync. The existing Chips database was remapped to presets —
+  `Chips & Crisps` (106), `Popcorn, Puffs & Pretzels` (38),
 `Cheese` (2), `Crackers` (2), `General Merchandise` (1).
 
 **New items auto-categorize on import.** When a lookup finds a product,
@@ -570,7 +582,7 @@ to the SQLite databases and are git-ignored with the rest of `databases/`.
 ## Tests
 
 ```bash
-python3 -m unittest test_inventory -v   # 121 offline tests, incl. mocked-HTTP lookup mapping, bulk re-lookup/delete selection, schema migration, discontinued flag, undo history, stock warning (also runs under pytest if installed)
+python3 -m unittest test_inventory -v   # 124 offline tests, incl. mocked-HTTP lookup mapping, bulk re-lookup/delete/qty/category selection, schema migration, category registry rename/remove + cloud category sync, discontinued flag, undo history, stock warning (also runs under pytest if installed)
 ```
 
 ## Troubleshooting
