@@ -21,6 +21,31 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
+- **Data quality tools + clean CoPOS adapter contract quick wins (2026-12-20)** —
+  new `data_quality.py` (pure report/preview core: duplicate UPCs across
+  aisles, missing vendor/cost/category, GS1 check-digit/length validation,
+  cross-aisle and external enrichment previews, fill-empty-only recheck) and
+  `data_quality_ui.py` (`DataQualityDialog` tabs + `EnrichPreviewDialog`
+  preview/apply; **Data quality…** button on the audit row; disabled/read-only
+  in All databases view and Live Mode; explicit confirmed duplicate removal
+  and move-to-aisle actions; keeper fill preview; desktop enrichment applies
+  through `update_fields` history + per-DB cloud edit queue; existing values
+  never overwritten). Web `/inventory/` has parity via
+  `GET /api/inventory/data-quality`, `POST /api/inventory/enrich/preview`
+  (cross-aisle or external lookup, fields/scope/targets, 50-UPC external cap;
+  apply uses existing optimistic PATCH per row with empty-only recheck) and
+  `Data quality…` modal/preview UI with same guided actions and confirmation.
+  CoPOS adapter contract now lives in `copos-bridge/docs/ADAPTER_CONTRACT.md`
+  + header templates + synthetic fixture packs + pre-write backup ledger /
+  Restore CLI+GUI (owned by copos-bridge; linked from copos-sim &
+  spoilage-tracker docs). Deployed Worker
+  **`bc79f728-fd1c-460e-ab51-c56688b4357e`** (shell
+  `spoiled-rotten-shell-v22`); production report verified via hermes-llm
+  (`4,188 products across 17 active-product databases / 18 total DBs: 81
+  duplicate groups, missing vendor 866 / cost 720 / category 842, 3 invalid
+  GS1`) and read-only cross-aisle preview returned 1 proposal; UI report opened
+  read-only. Tests: **inventory 143/143**, **web 69/69**, **spoilage 36/36**,
+  **copos-bridge 48/48**. Other historical lines below retain earlier counts.
 - **Multi-select Undo + All databases view + latest parity fixes (2026-12-20)** —
   Undo changes… now lists the last 10 edits per user/database and selects
   multiple entries (`selectmode="extended"` in desktop Treeview; newest-first
@@ -33,13 +58,13 @@
   another aisle database (not category); web/laptop inventory row clicks only
   highlight, checkboxes are the sole multi-select trigger, phone cards show
   plain-text category, and the lookup queue sync endpoint clears cloud/local
-  queues after desktop identification. Tests: **inventory 135/135**,
+  queues after desktop identification. Tests at that stage: **inventory 135/135**,
   **web 62/62**, **spoilage 36/36**; deployed Worker
-  `28c346f4-b82c-4194-9f33-4fdfc20d71b1` (shell v21) verified live, including
+  `28c346f4-b82c-4194-9f33-4fdfc20d71b1` (shell v21; superseded above) verified live, including
   authenticated production All databases view over 4,188 products. Older
   entries below are historical snapshots — where they say last 4 / Move to:
   category, the current behavior is last 10 + multi-select / Move to database.
-- `python3 -m unittest test_inventory`: **135/135 tests pass** (and clean under
+- `python3 -m unittest test_inventory`: **143/143 tests pass** (and clean under
   `-W error::ResourceWarning` since 2026-12-18, after closing unclosed
   `HTTPError` response bodies in the provider 404 paths, `lookup_chain`'s
   exception handler, and `cloud_sync.py` HTTP errors).

@@ -37,6 +37,8 @@ from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
 
 import cloud_sync
+import data_quality as dq
+from data_quality_ui import DataQualityDialog
 import tkinter.font as tkfont
 
 from inventory_db import (ALL_FIELDS, DEFAULT_CATEGORIES,
@@ -1943,6 +1945,13 @@ class ScannerApp:
         self.undo_btn.pack(side="left", padx=(0, 4))
         self.undo_btn.bind("<Enter>", lambda e: self.undo_btn.configure(bg=MAC["separator"]))
         self.undo_btn.bind("<Leave>", lambda e: self.undo_btn.configure(bg=MAC["card"]))
+        self.data_quality_btn = tk.Button(
+            self.audit_row, text="Data quality…", command=self._show_data_quality,
+            font=MAC["font"] + (11,), bg=MAC["card"], fg=MAC["text"],
+            relief="flat", borderwidth=0, padx=10, pady=2, cursor="hand2")
+        self.data_quality_btn.pack(side="left", padx=(0, 4))
+        self.data_quality_btn.bind("<Enter>", lambda e: self.data_quality_btn.configure(bg=MAC["separator"]))
+        self.data_quality_btn.bind("<Leave>", lambda e: self.data_quality_btn.configure(bg=MAC["card"]))
         self.bulk_cat_btn = tk.Button(
             self.audit_row, text="Move to:", command=self._move_selected_database,
             font=MAC["font"] + (11,), bg=MAC["card"], fg=MAC["text"],
@@ -3304,7 +3313,7 @@ class ScannerApp:
         state = "disabled" if active else "normal"
         for name in ("new_db_btn", "edit_db_btn", "sync_btn", "live_btn",
                      "audit_btn", "inventory_audit_btn", "anomalies_btn",
-                     "undo_btn", "bulk_cat_btn", "add_cat_btn",
+                     "undo_btn", "data_quality_btn", "bulk_cat_btn", "add_cat_btn",
                      "manage_cat_btn"):
             btn = getattr(self, name, None)
             if btn is not None:
@@ -5037,6 +5046,138 @@ class ScannerApp:
 
     def _refresh_code_async(self, code: str) -> None:
         self._queue_refresh(code)
+
+    # ------------------------------------------------------------------
+    # Data quality + bulk enrichment
+    # ------------------------------------------------------------------
+    def _show_data_quality(self):
+        if self._guard_all_databases("use Data quality tools"):
+            return None
+        if self.live_mode:
+            self._log("Data quality tools are unavailable in Live Mode — exit Live Mode to use them locally (or use the web app).")
+            return None
+        old = getattr(self, "_data_quality_dialog", None)
+        if old is not None:
+            try:
+                if old.winfo_exists():
+                    old.destroy()
+            except tk.TclError:
+                pass
+        dialog = DataQualityDialog(self)
+        self._data_quality_dialog = dialog
+        return dialog
+
+    def data_quality_rows(self) -> list[dict]:
+        """Combined active rows from every local aisle database (read-only)."""
+        rows = self._collect_all_database_rows()
+        labels = {slugify(lbl): lbl for lbl in self.registry.list_labels()}
+        cur_slug = self._current_slug()
+        labels.setdefault(cur_slug, self.label)
+        out: list[dict] = []
+        for raw in rows:
+            row = dict(raw)
+            slug = row.get("_db_slug") or row.get("db_slug") or cur_slug
+            row["db_slug"] = slug
+            row["db_label"] = row.get("_db_label") or row.get("db_label") or labels.get(slug, slug)
+            out.append(row)
+        return out
+
+    def apply_data_quality_proposals(self, proposals, allowed_categories=None) -> dict:
+        """Fill only still-empty fields on each target row; never overwrites."""
+        applied_rows = 0
+        applied_fields = 0
+        skipped = 0
+        errors: list[str] = []
+        handles: dict[str, tuple[InventoryDB, bool]] = {}
+        current_slug = self._current_slug()
+        current_dirty = False
+        try:
+            for prop in proposals or []:
+                slug = str(prop.get("db_slug") or prop.get("_db_slug") or "").strip()
+                upc = str(prop.get("upc") or "").strip()
+                if not slug or not upc:
+                    skipped += 1
+                    continue
+                if slug in handles:
+                    db, is_current = handles[slug]
+                else:
+                    if slug == current_slug:
+                        db, is_current = self.db, True
+                    else:
+                        label = next((lbl for lbl in self.registry.list_labels()
+                                      if slugify(lbl) == slug), display_label(slug))
+                        if not self.registry.exists(label):
+                            errors.append(f"{slug}: database not found")
+                            skipped += 1
+                            continue
+                        db, is_current = self.registry.open(label), False
+                    handles[slug] = (db, is_current)
+                row = db.get(upc)
+                if row is None:
+                    skipped += 1
+                    continue
+                fields = dq.recheck_proposal(
+                    row, prop.get("fields") or prop.get("fields_to_fill") or {},
+                    allowed_categories)
+                if not fields:
+                    skipped += 1
+                    continue
+                before = {k: row.get(k) for k in fields}
+                try:
+                    updated = db.update_fields(upc, fields)
+                    if updated is None:
+                        skipped += 1
+                        continue
+                    if (not is_current) and self.cloud_agent is not None:
+                        try:
+                            self.cloud_agent.enqueue_edit(slug, upc, fields, base_fields=before)
+                        except Exception as exc:
+                            errors.append(f"{upc}: queued cloud edit failed: {exc}")
+                    applied_rows += 1
+                    applied_fields += len(fields)
+                    if is_current:
+                        current_dirty = True
+                except Exception as exc:
+                    errors.append(f"{upc}: {exc}")
+        finally:
+            for slug, (db, is_current) in handles.items():
+                if not is_current:
+                    try:
+                        db.close()
+                    except Exception:
+                        pass
+        if applied_rows:
+            self._log(
+                f"Data quality enrichment: filled {applied_fields} empty field(s) on "
+                f"{applied_rows} product(s); skipped {skipped} existing/stale row(s).")
+        if current_dirty:
+            try:
+                self.refresh_list()
+            except Exception:
+                pass
+        return {"applied_rows": applied_rows, "applied_fields": applied_fields,
+                "skipped": skipped, "errors": errors}
+
+    def open_data_quality_product(self, db_slug: str, upc: str):
+        """Jump from a data-quality report row to the product's details dialog."""
+        old = getattr(self, "_data_quality_dialog", None)
+        if old is not None:
+            try:
+                if old.winfo_exists():
+                    old.destroy()
+            except tk.TclError:
+                pass
+        self._data_quality_dialog = None
+        if self._is_all_databases():
+            # Data quality is opened from a specific DB; return to that view.
+            self._all_databases_mode = False
+            self._set_all_databases_controls(False)
+        target_label = next((lbl for lbl in self.registry.list_labels()
+                             if slugify(lbl) == db_slug), display_label(db_slug))
+        if slugify(self.label) != db_slug and self.registry.exists(target_label):
+            self._switch_db(target_label)
+        self.refresh_list(prefer_code=upc)
+        self.show_details(upc)
 
     def _show_undo_history(self) -> None:
         if self._guard_all_databases("use Undo changes"):

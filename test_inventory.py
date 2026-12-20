@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import cloud_agent
 import cloud_sync
+import data_quality as dq
 import inventory_db
 from inventory_db import (DEFAULT_DATABASE_LABEL, DatabaseRegistry,
                           InventoryDB, display_label, is_valid_gtin,
@@ -3413,6 +3414,233 @@ class TestUndoHistory(DbTestCase):
                     os.remove(path + suffix)
                 except FileNotFoundError:
                     pass
+
+
+class TestDataQualityCore(unittest.TestCase):
+    @staticmethod
+    def row(**over):
+        base = {"db_slug": "dairy", "db_label": "Dairy", "upc": "012000161001",
+                "title": "Milk", "brand": "ACME", "vendor": "", "category": "Dairy",
+                "size": "1 gal", "description": "", "srp": None, "cost": None,
+                "quantity_on_hand": 3, "shelf_stock": 3, "back_stock": 0,
+                "lookup_status": "found", "rev": 1, "updated_at": ""}
+        base.update(over)
+        return base
+
+    def test_gs1_validation_matches_js_rules(self):
+        self.assertEqual(dq.gs1_check("012000161001"), {
+            "valid": True, "reason": "", "format": "UPC-A",
+            "gtin14": "00012000161001", "expected": 1})
+        self.assertTrue(dq.gs1_check("400123456003")["valid"])
+        self.assertTrue(dq.gs1_check("036000291452")["valid"])
+        bad = dq.gs1_check("012000161002")
+        self.assertFalse(bad["valid"])
+        self.assertIn("check digit mismatch (expected 1)", bad["reason"])
+        self.assertEqual(dq.gs1_check(".1001")["reason"], "non-numeric code (PLU or text)")
+        self.assertEqual(dq.gs1_check("1234")["reason"], "length must be 8-14 digits")
+        self.assertEqual(dq.gs1_check("")["reason"], "empty code")
+        self.assertTrue(dq.gtin_valid("012000161001"))
+        self.assertFalse(dq.gtin_valid("012000161002"))
+
+    def test_reports_duplicates_missing_and_invalid_codes(self):
+        rows = [
+            self.row(vendor="", cost=None, category=""),
+            self.row(db_slug="chips", db_label="Chips", title="Milk duplicate",
+                     vendor="ACME", cost=2, category="Dairy"),
+            self.row(db_slug="baking", db_label="Baking", upc="012000161002", title="Bad code"),
+            self.row(db_slug="baking", db_label="Baking", upc=".1001", title="PLU item", category=""),
+        ]
+        rep = dq.analyze_products(rows)
+        self.assertEqual(rep["summary"]["products"], 4)
+        self.assertEqual(rep["summary"]["databases"], 3)
+        self.assertEqual(rep["summary"]["duplicate_groups"], 1)
+        self.assertEqual(rep["summary"]["duplicate_rows"], 2)
+        self.assertEqual(rep["summary"]["missing"]["vendor"], 3)
+        self.assertEqual(rep["summary"]["missing"]["cost"], 3)
+        self.assertEqual(rep["summary"]["missing"]["category"], 2)
+        self.assertEqual(rep["summary"]["invalid_gtins"], 2)
+        self.assertEqual(rep["duplicates"][0]["upc"], "012000161001")
+        self.assertEqual([r["db_slug"] for r in rep["duplicates"][0]["rows"]], ["chips", "dairy"])
+        self.assertFalse(rep["invalid_gtins"][0]["gs1"]["valid"])
+
+    def test_cross_aisle_preview_never_overwrites_and_uses_sources(self):
+        rows = [
+            self.row(vendor="", cost=None, category="", title="Milk A", srp=4.5),
+            self.row(db_slug="chips", db_label="Chips", vendor="ACME", cost=2.1,
+                     category="Dairy", title="Milk B", srp=9.9),
+        ]
+        preview = dq.build_cross_aisle_preview(rows, fields=["vendor", "cost", "category"])
+        self.assertEqual(len(preview), 1)
+        p = preview[0]
+        self.assertEqual(p["db_slug"], "dairy")
+        self.assertEqual(p["fields"], {"vendor": "ACME", "cost": 2.1, "category": "Dairy"})
+        self.assertEqual(p["source"], "Chips")
+        self.assertEqual([c["field"] for c in p["changes"]], ["vendor", "cost", "category"])
+        self.assertNotIn("title", p["fields"])
+        self.assertNotIn("srp", p["fields"])
+        self.assertEqual(dq.build_cross_aisle_preview(rows, source_slug="dairy"), [])
+        no_cat = dq.build_cross_aisle_preview(rows, allowed_categories=["Chips"])
+        self.assertNotIn("category", no_cat[0]["fields"])
+
+    def test_external_preview_and_recheck(self):
+        rows = [
+            self.row(vendor="", cost=None, category="", title=""),
+            self.row(db_slug="chips", db_label="Chips", vendor="Existing"),
+        ]
+        lookups = {"012000161001": {
+            "found": True, "source": "openfoodfacts",
+            "info": {"title": "Looked Up Milk", "brand": "ACME", "vendor": "ACME",
+                     "category": "Dairy", "size": "1 gal", "description": "Fresh"},
+        }}
+        preview = dq.build_external_preview(
+            rows, lookups, fields=["vendor", "category", "title", "brand", "cost"])
+        self.assertEqual(len(preview), 1)
+        self.assertEqual(preview[0]["db_slug"], "dairy")
+        self.assertEqual(preview[0]["fields"], {
+            "vendor": "ACME", "category": "Dairy", "title": "Looked Up Milk"})
+        self.assertEqual(preview[0]["source"], "openfoodfacts")
+        self.assertNotIn("chips", [p["db_slug"] for p in preview])
+        self.assertEqual(
+            dq.build_external_preview([rows[1]], lookups, fields=["vendor"]), [])
+        target = self.row(vendor="Filled Elsewhere", cost=None, category="")
+        self.assertEqual(dq.recheck_proposal(target, {"vendor": "ACME", "cost": 2.5, "category": "Dairy"}),
+                         {"cost": 2.5, "category": "Dairy"})
+        self.assertEqual(dq.recheck_proposal(self.row(vendor="x"), {"vendor": "ACME"}), {})
+        self.assertEqual(dq.recheck_proposal(self.row(), {"unknown": "x"}), {})
+
+
+@unittest.skipUnless(os.environ.get("DISPLAY"), "GUI test needs a display (use xvfb-run)")
+class TestDataQualityGui(unittest.TestCase):
+    def setUp(self):
+        import tkinter as tk
+        self.td = tempfile.mkdtemp()
+        self.registry = DatabaseRegistry(base_dir=Path(self.td) / "databases")
+        d = self.registry.open("Dairy")
+        try:
+            d.record_scan("012000161001", {"lookup_status": "found", "title": "Milk A", "brand": "ACME",
+                                           "vendor": "", "category": "", "srp": 4.5}, ["seed"], 3)
+            d.update_fields("012000161001", {"vendor": "", "cost": None, "category": ""}, history=False)
+            d.record_scan("012000161002", {"lookup_status": "found", "title": "Bad code", "brand": "BAD",
+                                           "vendor": "", "category": "", "cost": None}, ["seed"], 1)
+        finally:
+            d.close()
+        c = self.registry.open("Chips")
+        try:
+            c.record_scan("012000161001", {"lookup_status": "found", "title": "Milk B", "brand": "ACME",
+                                           "vendor": "ACME", "cost": 2.1, "category": "Milk", "srp": 9.9}, ["seed"], 2)
+        finally:
+            c.close()
+        t = self.registry.open("New Aisle")
+        try:
+            t.record_scan("5449000000996", {"lookup_status": "found", "title": "Other"}, ["seed"], 1)
+        finally:
+            t.close()
+        self.root = tk.Tk()
+        self.app = ScannerApp(self.root, registry=self.registry, label="Dairy")
+        self.root.update()
+
+    def tearDown(self):
+        try:
+            dlg = getattr(self.app, "_data_quality_dialog", None)
+            if dlg is not None and dlg.winfo_exists():
+                dlg.destroy()
+            self.root.destroy()
+        except Exception:
+            pass
+        shutil.rmtree(self.td, ignore_errors=True)
+
+    def test_data_quality_button_fits_and_reports(self):
+        self.assertTrue(hasattr(self.app, "data_quality_btn"))
+        self.assertIn("Data quality", self.app.data_quality_btn.cget("text"))
+        self.root.update_idletasks()
+        row = self.app.audit_row
+        self.assertLessEqual(self.app.data_quality_btn.winfo_x() + self.app.data_quality_btn.winfo_width(),
+                             row.winfo_width() + 2)
+        dlg = self.app._show_data_quality()
+        self.root.update()
+        self.assertTrue(dlg.winfo_exists())
+        self.assertIn("duplicate UPC group", dlg.summary_label.cget("text"))
+        self.assertEqual(len(dlg.dup_tree.get_children()), 2)
+        self.assertGreaterEqual(len(dlg.gs1_tree.get_children()), 1)
+        self.assertGreaterEqual(len(dlg.missing_tree.get_children()), 2)
+
+    def test_duplicate_keeper_preview_and_non_overwriting_enrichment(self):
+        self.registry.open("Chips").close()
+        dlg = self.app._show_data_quality()
+        self.root.update()
+        chips_entry = next(e for e in dlg._dup_rows
+                           if e["row"]["upc"] == "012000161001" and e["row"]["db_slug"] == "chips")
+        dlg.dup_tree.selection_set(chips_entry["iid"])
+        dlg.set_selected_keeper()
+        self.assertEqual(dlg.keepers["012000161001"], "chips")
+        dairy_entry = next(e for e in dlg._dup_rows
+                           if e["row"]["upc"] == "012000161001" and e["row"]["db_slug"] == "dairy")
+        dlg.dup_tree.selection_set(dairy_entry["iid"])
+        preview = dlg.fill_from_keeper()
+        self.root.update()
+        self.assertIsNotNone(preview)
+        proposals = preview.proposals
+        self.assertEqual(len(proposals), 1)
+        self.assertEqual(proposals[0]["db_slug"], "dairy")
+        self.assertEqual(proposals[0]["fields"], {"vendor": "ACME", "cost": 2.1, "category": "Milk"})
+        rotated = preview.apply_selected()
+        self.root.update()
+        self.assertEqual(rotated["applied_rows"], 1)
+        self.assertEqual(rotated["applied_fields"], 3)
+        d = self.registry.open("Dairy")
+        try:
+            row = d.get("012000161001")
+            self.assertEqual((row["vendor"], row["cost"], row["category"], row["title"], row["srp"]),
+                             ("ACME", 2.1, "Milk", "Milk A", 4.5))
+            # Existing fields are never overwritten; only empty fields are filled.
+            before_title = row["title"]
+            res = self.app.apply_data_quality_proposals([{
+                "db_slug": "dairy", "upc": "012000161001",
+                "fields": {"title": "SHOULD NOT APPLY", "brand": "SHOULD NOT",
+                           "description": "Filled size only", "gpc_category": "IGNORED"},
+            }], allowed_categories=["Milk"])
+            self.assertEqual(res["applied_rows"], 1)
+            self.assertEqual(res["applied_fields"], 1)
+            row = d.get("012000161001")
+            self.assertEqual(row["title"], before_title)
+            self.assertEqual(row["description"], "Filled size only")
+        finally:
+            d.close()
+
+    def test_duplicate_removal_requires_explicit_confirmation(self):
+        dlg = self.app._show_data_quality()
+        self.root.update()
+        entry = next(e for e in dlg._dup_rows
+                     if e["row"]["upc"] == "012000161001" and e["row"]["db_slug"] == "chips")
+        with mock.patch("data_quality_ui.messagebox.askyesno", return_value=False):
+            res = dlg.remove_duplicate(entry=entry, confirm=True)
+        self.assertIsNone(res)
+        c = self.registry.open("Chips")
+        try:
+            self.assertIsNotNone(c.get("012000161001"))
+        finally:
+            c.close()
+        # New aisle move action works on a non-current duplicate row.
+        moved = dlg.move_duplicate_to("New Aisle", entry=entry)
+        self.assertTrue(moved and moved["ok"])
+        c = self.registry.open("Chips")
+        try:
+            self.assertIsNone(c.get("012000161001"))
+        finally:
+            c.close()
+        t = self.registry.open("New Aisle")
+        try:
+            self.assertIsNotNone(t.get("012000161001"))
+            self.assertEqual(t.get("5449000000996")["title"], "Other")
+        finally:
+            t.close()
+
+    def test_all_databases_view_blocks_data_quality(self):
+        self.app._all_databases_mode = True
+        logs = []
+        self.app._log = logs.append
+        self.assertIsNone(self.app._show_data_quality())
+        self.assertIn("read-only", logs[-1].lower())
 
 
 if __name__ == "__main__":
