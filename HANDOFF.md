@@ -25,6 +25,20 @@
   `-W error::ResourceWarning` since 2026-12-18, after closing unclosed
   `HTTPError` response bodies in the provider 404 paths, `lookup_chain`'s
   exception handler, and `cloud_sync.py` HTTP errors).
+- **Save & close on product edit dialogs (2026-12-20)** — desktop
+  `DetailPopover` now has a primary **Save & close** button (`_save(close_after=True)`)
+  beside **Save changes**; Save & close validates, saves, and destroys the
+  dialog only after success (no-changes also closes; validation/save errors
+  keep it open). Uses the same DetailPopover class for Local and Live Mode.
+  Web `/inventory/` product modal has matching **Save changes** (stays open,
+  updates `state.editing`/meta rev so a second edit uses the fresh baseline)
+  and primary **Save & close** (form submit; Enter also saves & closes), with
+  offline/conflict paths honoring close-versus-stay. Shell cache bumped to
+  `spoiled-rotten-shell-v18`. Xvfb GUI verified button presence, Save changes
+  staying open, Save & close saving+closing, invalid form staying open and
+  no-changes closing; browser verified Save changes staying open with updated
+  row/rev then Save & close saving+closing. Tests: **inventory 124/124**,
+  **web 55/55**, **spoilage 35/35**.
 - **Bulk actions + category management (2026-12-19)** — all multi-select
   actions now apply to the whole selection: `+1 Qty`/`−1 Qty`
   (`_adjust_qty`), quick category dropdown (`_set_category_for_codes`), quick

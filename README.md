@@ -69,8 +69,10 @@ SQLite inventory with quantity tracking. Comes with both a **Tkinter GUI**
   still recorded.
 - **Editable entries** — double-click a product row to open an editable
   product-details window: every database field is a text entry; **Save
-  changes** validates (prices, quantity, nutrition JSON) and writes back to
-  SQLite.
+  changes** validates and writes back without closing (status shows Saved ✓),
+  while **Save & close** validates, saves, and closes the window only on
+  success (validation/save errors keep the window open so nothing is lost).
+  Prices, quantity, stock split and nutrition JSON are validated before write.
 - **Quick category curation from the table** — click any Category cell in
   the main table (or use the “Category for selected product” dropdown) to
   pick or clear a preset category and save immediately, without opening the

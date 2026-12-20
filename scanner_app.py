@@ -408,8 +408,11 @@ class DetailPopover(tk.Toplevel):
         # Buttons row
         btn_row = tk.Frame(outer, bg=MAC["card"])
         btn_row.pack(fill="x", pady=(10, 0))
-        self._mac_button(btn_row, "Save changes", self._save,
+        self._mac_button(btn_row, "Save & close",
+                         lambda: self._save(close_after=True),
                          primary=True).pack(side="left", padx=(0, 8))
+        self._mac_button(btn_row, "Save changes",
+                         self._save).pack(side="left", padx=(0, 8))
         image_url = urllib.parse.urlsplit(str(row.get("image_url") or "").strip())
         image_url = (image_url.geturl()
                      if image_url.scheme in ("http", "https") and image_url.netloc
@@ -605,8 +608,12 @@ class DetailPopover(tk.Toplevel):
             return self.on_save(self.row["upc"], fields, base_fields=base_fields)
         return self.on_save(self.row["upc"], fields)
 
-    def _save(self) -> None:
-        """Validate the form and persist it through the on_save callback."""
+    def _save(self, close_after: bool = False) -> None:
+        """Validate the form and persist it through the on_save callback.
+
+        ``Save changes`` keeps this window open (status shows Saved ✓);
+        ``Save & close`` closes it only after a successful save.
+        """
         fields, error = self._collect_fields()
         if error:
             messagebox.showwarning("Edit product", error, parent=self)
@@ -621,7 +628,10 @@ class DetailPopover(tk.Toplevel):
                 changed[key] = value
                 base_fields[key] = old
         if not changed:
-            self.status_label.configure(text="No changes to save.")
+            if close_after:
+                self.destroy()
+            else:
+                self.status_label.configure(text="No changes to save.")
             return
         ok, result = self._call_on_save(changed, base_fields)
         if not ok:
@@ -630,6 +640,8 @@ class DetailPopover(tk.Toplevel):
         self.row.update(result)
         self._refresh_info()
         self.status_label.configure(text="Saved ✓", fg=MAC["green"])
+        if close_after:
+            self.destroy()
 
     def _do_refresh(self):
         if self.on_refresh:
