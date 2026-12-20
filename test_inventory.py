@@ -1885,6 +1885,8 @@ class FakeCloud:
                 return self._export()
             if method == "POST" and route == "/api/sync/inventory/add":
                 return self._add(payload or {})
+            if method == "POST" and route == "/api/sync/inventory/lookup":
+                return self._sync_lookup(payload or {})
             if method == "POST" and route == "/api/inventory/scan":
                 return self._scan(payload or {})
             if route == "/api/inventory/categories":
@@ -1892,6 +1894,11 @@ class FakeCloud:
                     return self._rename_category(payload or {})
                 if method == "DELETE":
                     return self._delete_category(payload or {})
+            if route.endswith("/move") and method == "POST":
+                match = re.match(r"^/api/inventory/products/([^/]+)/move$", route)
+                if match:
+                    upc = urllib.parse.unquote(match.group(1))
+                    return self._move(upc, payload or {})
             match = re.match(r"^/api/inventory/products/([^/]+)$", route)
             if match:
                 upc = urllib.parse.unquote(match.group(1))
@@ -2208,6 +2215,123 @@ class FakeCloud:
         if oid:
             self.ops[oid] = json.loads(json.dumps(resp))
         self._maybe_fail()
+        return resp
+
+
+    def _sync_lookup(self, payload: dict) -> dict:
+        items = payload.get("items") if isinstance(payload, dict) else None
+        if not isinstance(items, list):
+            items = [payload]
+        out = {"ok": True, "processed": 0, "updated": 0, "cleared": 0,
+               "skipped": 0, "results": []}
+        for raw in items:
+            slug = str((raw or {}).get("db_slug") or "")
+            upc = str((raw or {}).get("upc") or "")
+            row = self.product(slug, upc)
+            if row is None:
+                out["skipped"] += 1
+                out["results"].append({"db_slug": slug, "upc": upc,
+                                       "status": "missing", "updated": False,
+                                       "cleared": False, "product": None})
+                continue
+            out["processed"] += 1
+            status = str(raw.get("status") or "not_found")
+            info = raw.get("info") or {}
+            changed = []
+            if status == "found":
+                for field in cloud_agent.TEXT_FIELDS:
+                    val = str(info.get(field) or "").strip()
+                    if val and not str(row.get(field) or "").strip():
+                        row[field] = val
+                        changed.append(field)
+                for field in cloud_agent.PRICE_FIELDS:
+                    val = info.get(field)
+                    if val in (None, ""):
+                        continue
+                    try:
+                        num = float(val)
+                    except (TypeError, ValueError):
+                        continue
+                    if row.get(field) in (None, ""):
+                        row[field] = num
+                        changed.append(field)
+                if row.get("lookup_status") != "found":
+                    row["lookup_status"] = "found"
+                sources = [str(x).strip() for x in (raw.get("sources") or [])
+                           if str(x).strip()]
+                cur = [x.strip() for x in str(row.get("lookup_sources") or "").split(",")
+                       if x.strip()]
+                merged = cur + [x for x in sources if x not in cur]
+                if merged and ",".join(merged) != str(row.get("lookup_sources") or ""):
+                    row["lookup_sources"] = ",".join(merged)
+            if changed:
+                row["rev"] = self._next_rev()
+                row["updated_at"] = self._now()
+                row["updated_by"] = "Online lookup"
+                out["updated"] += 1
+            cleared = False
+            key = f"{slug}:{upc}"
+            if (status == "found" or raw.get("clear_queue")) and key in self.lookup_queue:
+                self.lookup_queue.pop(key, None)
+                cleared = True
+                out["cleared"] += 1
+            out["results"].append({
+                "db_slug": slug, "upc": upc, "status": status,
+                "updated": bool(changed), "cleared": cleared,
+                "product": dict(row),
+            })
+        self.mutation_log.append(("", "sync-lookup"))
+        return out
+
+    def _move(self, upc: str, payload: dict) -> dict:
+        from_slug = str(payload.get("from_db") or "")
+        to_slug = str(payload.get("to_db") or "")
+        source = self.product(from_slug, upc)
+        if source is None:
+            raise cloud_sync.CloudSyncError("Product not found.", 404)
+        if to_slug not in self.databases or int(self.databases[to_slug].get("deleted") or 0):
+            raise cloud_sync.CloudSyncError("Destination database not found.", 404)
+        if payload.get("base_rev") not in (None, "") and not payload.get("force"):
+            if int(source.get("rev") or 0) != int(payload.get("base_rev") or 0):
+                raise cloud_sync.CloudSyncError("Product changed elsewhere.", 409)
+        dest = self.products.get(f"{to_slug}:{upc}")
+        if dest and not int(dest.get("deleted") or 0):
+            raise cloud_sync.CloudSyncError(
+                f"UPC {upc} already exists in destination.", 409)
+        now = self._now()
+        if dest is not None:
+            for field in cloud_agent.ALL_FIELDS:
+                if field == "upc":
+                    continue
+                dest[field] = source.get(field)
+            dest["db_slug"] = to_slug
+            dest["deleted"] = 0
+            dest["rev"] = self._next_rev()
+            dest["updated_at"] = now
+            dest["updated_by"] = "Main Desktop"
+            if payload.get("discontinued") not in (None, ""):
+                dest["discontinued"] = inventory_db.coerce_flag_safe(
+                    payload.get("discontinued"), "discontinued")
+        else:
+            dest = dict(source)
+            dest["db_slug"] = to_slug
+            dest["rev"] = self._next_rev()
+            dest["updated_at"] = now
+            dest["updated_by"] = "Main Desktop"
+            if payload.get("discontinued") not in (None, ""):
+                dest["discontinued"] = inventory_db.coerce_flag_safe(
+                    payload.get("discontinued"), "discontinued")
+            self.products[f"{to_slug}:{upc}"] = dest
+        source["deleted"] = 1
+        source["rev"] = self._next_rev()
+        source["updated_at"] = now
+        source["updated_by"] = "Main Desktop"
+        self.lookup_queue.pop(f"{from_slug}:{upc}", None)
+        self.mutation_log.append(("", "move"))
+        oid = str(payload.get("op_id") or "")
+        resp = {"ok": True, "product": dict(dest), "from_db": from_slug, "to_db": to_slug}
+        if oid:
+            self.ops[oid] = json.loads(json.dumps(resp))
         return resp
 
 
@@ -2824,6 +2948,319 @@ class TestCloudAgent(CloudAgentTestCase):
             db.close()
 
 
+    def test_pull_found_row_clears_desktop_pending_lookup_queue(self):
+        slug = "lookup-pull"
+        self.cloud.add_database(slug, "Lookup Pull", 0)
+        upc = "5449000000996"
+        row = self.seed_local("Lookup Pull", upc, qty=1, title="Lookup Item",
+                              lookup_status="found")
+        self.cloud.seed_from_local(slug, row)
+        agent = self.agent()
+        agent.tick()  # first pull links the identical local row
+        db = self.local_db("Lookup Pull")
+        try:
+            db.record_scan(upc, {"lookup_status": "not_found", "title": ""}, [], 0)
+            db.queue_lookup(upc)
+            self.assertEqual(db.pending_lookups(), [upc])
+        finally:
+            db.close()
+        with self.cloud.lock:
+            cprod = self.cloud.products[f"{slug}:{upc}"]
+            cprod["rev"] = self.cloud._next_rev()
+            cprod["lookup_status"] = "found"
+            cprod["title"] = "Lookup Item"
+        agent.tick()
+        db = self.local_db("Lookup Pull")
+        try:
+            self.assertEqual(db.pending_lookups(), [])
+            self.assertEqual(db.get(upc)["lookup_status"], "found")
+            self.assertEqual(db.get(upc)["title"], "Lookup Item")
+        finally:
+            db.close()
+
+    def test_lookup_result_pushed_to_cloud_clears_both_queues(self):
+        slug = "lookup-push"
+        self.cloud.add_database(slug, "Lookup Push", 0)
+        upc = "036000291452"
+        row = self.seed_local("Lookup Push", upc, qty=1, title="",
+                              brand="", lookup_status="not_found")
+        self.cloud.seed_from_local(slug, row)
+        with self.cloud.lock:
+            cprod = self.cloud.products[f"{slug}:{upc}"]
+            cprod.update({"title": "", "brand": "", "lookup_status": "not_found"})
+            self.cloud.lookup_queue[f"{slug}:{upc}"] = {
+                "db_slug": slug, "upc": upc, "state": "queued"}
+        db = self.local_db("Lookup Push")
+        try:
+            self.assertTrue(db.queue_lookup(upc))
+        finally:
+            db.close()
+        agent = self.agent()
+        agent.enqueue_lookup(slug, upc, {"title": "Desktop Lookup",
+                                         "brand": "ACME", "srp": 4.25},
+                             ["upcitemdb"])
+        result = agent.flush_outbox()
+        self.assertEqual(result["flushed"], 1)
+        self.assertEqual(result["network_error"], False)
+        with self.cloud.lock:
+            cp = self.cloud.products[f"{slug}:{upc}"]
+            self.assertEqual(cp["title"], "Desktop Lookup")
+            self.assertEqual(cp["brand"], "ACME")
+            self.assertEqual(cp["lookup_status"], "found")
+            self.assertIn("upcitemdb", cp.get("lookup_sources", ""))
+            self.assertNotIn(f"{slug}:{upc}", self.cloud.lookup_queue)
+        db = self.local_db("Lookup Push")
+        try:
+            self.assertEqual(db.pending_lookups(), [])
+            got = db.get(upc)
+            self.assertEqual(got["lookup_status"], "found")
+            self.assertEqual(got["title"], "Desktop Lookup")
+        finally:
+            db.close()
+
+    def test_move_queued_to_cloud_moves_row_and_transfers_key(self):
+        slug, to_slug = "move-from", "move-to"
+        self.cloud.add_database(slug, "Move From", 0)
+        self.cloud.add_database(to_slug, "Move To", 0)
+        upc = "012000161155"
+        row = self.seed_local("Move From", upc, qty=5, title="Movable",
+                              category="Dairy", srp=2.5, cost=1.25)
+        self.cloud.seed_from_local(slug, row)
+        with self.cloud.lock:
+            base_rev = int(self.cloud.products[f"{slug}:{upc}"].get("rev") or 0)
+        raw = self.local_db("Move From")
+        dest_raw = InventoryDB(str(cloud_sync.local_db_path(self.registry, to_slug)))
+        try:
+            self.assertEqual(inventory_db.move_product_to_database(
+                raw, dest_raw, upc)["title"], "Movable")
+            self.assertIsNone(raw.get(upc))
+        finally:
+            raw.close()
+            dest_raw.close()
+        dest_check = self.local_db("Move To")
+        try:
+            self.assertEqual(dest_check.get(upc)["quantity_on_hand"], 5)
+            self.assertEqual(dest_check.get(upc)["category"], "Dairy")
+        finally:
+            dest_check.close()
+        agent = self.agent()
+        agent.enqueue_move(slug, to_slug, upc, base_rev=base_rev)
+        out = agent.flush_outbox()
+        self.assertEqual(out["flushed"], 1)
+        self.assertEqual(out["network_error"], False)
+        with self.cloud.lock:
+            src = self.cloud.products[f"{slug}:{upc}"]
+            dst = self.cloud.products[f"{to_slug}:{upc}"]
+            self.assertEqual(int(src["deleted"]), 1)
+            self.assertEqual(int(dst["deleted"]), 0)
+            self.assertEqual(dst["title"], "Movable")
+            self.assertEqual(dst["quantity_on_hand"], 5)
+        st = cloud_sync.load_sync_state(self.registry)
+        keys = set(st.get("cloud_keys") or [])
+        self.assertNotIn(f"{slug}:{upc}", keys)
+        self.assertIn(f"{to_slug}:{upc}", keys)
+        dest = self.local_db("Move To")
+        try:
+            self.assertEqual(dest.get(upc)["title"], "Movable")
+        finally:
+            dest.close()
+
+    def test_local_move_helpers_refuse_active_duplicate(self):
+        t1, t2 = tempfile.mkstemp(suffix=".db"), tempfile.mkstemp(suffix=".db")
+        os.close(t1[0]); os.close(t2[0])
+        src, dst = InventoryDB(t1[1]), InventoryDB(t2[1])
+        try:
+            src.record_scan("012000161155", {"title": "Source", "shelf_stock": 3,
+                                             "back_stock": 2}, [], 5)
+            dst.record_scan("012000161155", {"title": "Duplicate"}, [], 1)
+            with self.assertRaises(ValueError):
+                inventory_db.move_product_to_database(src, dst, "012000161155")
+            self.assertIsNotNone(src.get("012000161155"))
+            self.assertEqual(dst.get("012000161155")["title"], "Duplicate")
+        finally:
+            src.close(); dst.close()
+            for _, path in (t1, t2):
+                for suffix in ("", "-wal", "-shm"):
+                    try:
+                        os.remove(path + suffix)
+                    except FileNotFoundError:
+                        pass
+
+
+class TestMoveToDatabaseAction(unittest.TestCase):
+    class _FakeTree:
+        def __init__(self, children, selected):
+            self._children = list(children)
+            self._selected = set(selected)
+        def get_children(self, _item=""):
+            return tuple(self._children)
+        def selection(self):
+            return tuple(c for c in self._children if c in self._selected)
+
+    class _FakeRegistry:
+        def __init__(self, labels, dest):
+            self._labels = list(labels)
+            self._dest = dest
+            self.opened = []
+        def list_labels(self):
+            return list(self._labels)
+        def exists(self, label):
+            return label in self._labels
+        def open(self, label):
+            self.opened.append(label)
+            return self._dest
+
+    class _FakeAgent:
+        def __init__(self):
+            self.moves = []
+        def enqueue_move(self, *args, **kwargs):
+            self.moves.append((args, kwargs))
+
+    def setUp(self):
+        td = tempfile.mkdtemp()
+        self.src_path = str(Path(td) / "source.db")
+        self.dest_path = str(Path(td) / "dest.db")
+        self.src = InventoryDB(self.src_path)
+        self.dest = InventoryDB(self.dest_path)
+        self.agent = self._FakeAgent()
+        self.registry = self._FakeRegistry(["Dairy", "Chips"], self.dest)
+        self.app = ScannerApp.__new__(ScannerApp)
+        self.app.db = self.src
+        self.app.label = "Dairy"
+        self.app.live_mode = False
+        self.app.registry = self.registry
+        self.app.cloud_agent = self.agent
+        self.app.tree = self._FakeTree(["012000161155"], {"012000161155"})
+        self.app._current_slug = lambda: "dairy"
+        self.app.logs = []
+        self.app._log = self.app.logs.append
+        self.app.refresh_list = lambda prefer_code=None: None
+        self.app._on_tree_selection = lambda: None
+        self.app._update_queue_status = lambda: None
+        self.app._cancelled = []
+
+    def tearDown(self):
+        try:
+            self.src.close()
+        except Exception:
+            pass
+        try:
+            self.dest.close()
+        except Exception:
+            pass
+        shutil.rmtree(Path(self.src_path).parent, ignore_errors=True)
+
+    def test_moves_selected_product_to_destination_and_queues_cloud_move(self):
+        self.src.record_scan("012000161155", {"title": "Yogurt", "brand": "ACME",
+                                               "srp": 2.5, "cost": 1.1,
+                                               "category": "Dairy",
+                                               "shelf_stock": 2, "back_stock": 3}, [], 5)
+        before = self.src.get("012000161155")
+        result = self.app.move_selected_to_database("Chips")
+        self.assertEqual(result["moved"], 1)
+        self.assertEqual(result["failed"], 0)
+        self.assertIsNone(self.src.get("012000161155"))
+        reopened = InventoryDB(self.dest_path)
+        try:
+            row = reopened.get("012000161155")
+        finally:
+            reopened.close()
+        self.assertEqual(row["title"], "Yogurt")
+        self.assertEqual(row["quantity_on_hand"], 5)
+        self.assertEqual(row["shelf_stock"], before["shelf_stock"])
+        self.assertEqual(row["back_stock"], before["back_stock"])
+        self.assertEqual(row["category"], "Dairy")
+        self.assertEqual(self.registry.opened, ["Chips"])
+        self.assertEqual(len(self.agent.moves), 1)
+        args = self.agent.moves[0][0]
+        self.assertEqual(args[0], "dairy")
+        self.assertEqual(args[1], "chips")
+        self.assertEqual(args[2], "012000161155")
+        self.assertIn("Moved 1 product(s) from 'Dairy' to 'Chips'.", self.app.logs[-1])
+
+    def test_refuses_same_or_unknown_destination(self):
+        self.src.record_scan("012000161155", {"title": "Yogurt"}, [], 1)
+        for target in ("Dairy", "Unknown"):
+            result = self.app.move_selected_to_database(target)
+            self.assertEqual(result["moved"], 0)
+            self.assertGreaterEqual(result["failed"], 1)
+            self.assertIsNotNone(self.src.get("012000161155"))
+        self.assertEqual(self.agent.moves, [])
+
+    def test_duplicate_in_destination_fails_and_keeps_source(self):
+        self.src.record_scan("012000161155", {"title": "Yogurt"}, [], 1)
+        self.dest.record_scan("012000161155", {"title": "Already Here"}, [], 1)
+        result = self.app.move_selected_to_database("Chips")
+        self.assertEqual(result["moved"], 0)
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(self.src.get("012000161155")["title"], "Yogurt")
+        reopened = InventoryDB(self.dest_path)
+        try:
+            self.assertEqual(reopened.get("012000161155")["title"], "Already Here")
+        finally:
+            reopened.close()
+
+
+class TestAllDatabasesView(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.mkdtemp()
+        self.registry = DatabaseRegistry(base_dir=Path(self.td) / "databases")
+        for label, rows in (("Dairy", [
+            ("012000161155", {"title": "Milk", "brand": "ACME", "category": "Dairy"}, 3),
+            ("036000291452", {"title": "Cheese", "brand": "ACME", "category": "Dairy"}, 2),
+        ]), ("Chips", [
+            ("012000161155", {"title": "Milk", "brand": "ACME", "category": "Chips"}, 1),
+            ("5449000000996", {"title": "Chips", "brand": "Kettle", "category": "Chips"}, 4),
+        ])):
+            db = self.registry.open(label)
+            try:
+                for upc, info, qty in rows:
+                    db.record_scan(upc, {"lookup_status": "found", **info}, ["seed"], qty)
+            finally:
+                db.close()
+        self.app = ScannerApp.__new__(ScannerApp)
+        self.app.registry = self.registry
+        self.app.label = "Dairy"
+        self.app.db = self.registry.open("Dairy")
+        self.app._all_rows = []
+        self.app._all_databases_mode = False
+
+    def tearDown(self):
+        try:
+            self.app.db.close()
+        except Exception:
+            pass
+        shutil.rmtree(self.td, ignore_errors=True)
+
+    def test_collects_all_databases_with_unique_row_keys_and_duplicate_upcs(self):
+        rows = self.app._collect_all_database_rows()
+        self.assertEqual(len(rows), 4)
+        self.assertEqual({r["_db_label"] for r in rows}, {"Dairy", "Chips"})
+        self.assertEqual(len({r["_row_key"] for r in rows}), 4)
+        milk_rows = [r for r in rows if r["upc"] == "012000161155"]
+        self.assertEqual({r["_db_label"] for r in milk_rows}, {"Dairy", "Chips"})
+        self.assertEqual({r["_db_slug"] for r in milk_rows}, {"dairy", "chips"})
+
+    def test_filter_matches_product_and_database_fields(self):
+        rows = self.app._collect_all_database_rows()
+        self.assertEqual(len([r for r in rows if self.app._all_row_matches(r, "")]), 4)
+        self.assertEqual(len([r for r in rows if self.app._all_row_matches(r, "kettle")]), 1)
+        self.assertEqual(len([r for r in rows if self.app._all_row_matches(r, "dairy")]), 2)
+        self.assertEqual(len([r for r in rows if self.app._all_row_matches(r, "036000")]), 1)
+
+    def test_all_databases_view_blocks_mutations(self):
+        self.app._all_databases_mode = True
+        logs = []
+        self.app._log = logs.append
+        self.app.process_scan("999999999999")
+        self.assertIn("read-only", logs[-1].lower())
+        self.assertTrue(self.app._guard_all_databases("edit products"))
+        self.assertIn("read-only", logs[-1].lower())
+        # Leaving all-databases mode re-enables mutations.
+        self.app._all_databases_mode = False
+        self.assertFalse(self.app._guard_all_databases("edit products"))
+
+
 class TestUndoHistory(DbTestCase):
     def setUp(self):
         super().setUp()
@@ -2866,6 +3303,35 @@ class TestUndoHistory(DbTestCase):
         self.assertIsNone(self.db.get(self.upc))
         self.assertEqual(self.db.recent_edits(4), [])
 
+    def test_multi_entry_undo_newest_first_and_conflict_stops(self):
+        self.db.record_scan(self.upc, {"title": "Milk"}, [], 1)
+        self.db.set_quantity(self.upc, 5)
+        self.db.update_fields(self.upc, {"brand": "ACME"})
+        edits = self.db.recent_edits(10)
+        ids = [e["id"] for e in edits]
+        ok, msg = self.db.undo_history_entries(ids)
+        self.assertTrue(ok, msg)
+        self.assertIn("Undid 3 selected change(s)", msg)
+        self.assertIsNone(self.db.get(self.upc))
+
+        # Partial failure: newer unrelated edit is selected and succeeds,
+        # older edit to a field with a newer unselected edit must stop.
+        upc = "036000291452"
+        self.db.record_scan(upc, {"lookup_status": "not_found"}, [], 1)
+        self.db.update_fields(upc, {"title": "First"})
+        old_title = next(e for e in self.db.recent_edits(10)
+                         if e["action"] == "edit" and e["target"] == upc)
+        self.db.update_fields(upc, {"title": "Second"})
+        self.db.update_fields(upc, {"brand": "Brand Co"})
+        current = self.db.recent_edits(10)
+        # choose the newest brand edit + old title edit; title has a newer unselected edit
+        brand_id = max(e["id"] for e in current if e["target"] == upc)
+        ok, msg = self.db.undo_history_entries([old_title["id"], brand_id])
+        self.assertFalse(ok)
+        self.assertIn("Undid 1 of 2 selected change(s)", msg)
+        self.assertTrue(any(e["id"] == old_title["id"]
+                            for e in self.db.recent_edits(10)))
+
     def test_undo_discontinued_flag_edit_keeps_product_in_database(self):
         self.db.record_scan(self.upc, {"title": "Milk"}, [], 1)
         self.db.update_fields(self.upc, {"discontinued": 1})
@@ -2892,10 +3358,11 @@ class TestUndoHistory(DbTestCase):
         self.assertTrue(self.db.undo_history_entry(older["id"])[0])
         self.assertEqual(self.db.get(self.upc)["quantity_on_hand"], 1)
 
-    def test_undo_is_per_user_and_lists_only_four_recent(self):
-        for _ in range(6):
+    def test_undo_is_per_user_and_lists_only_ten_recent(self):
+        for _ in range(12):
             self.db.record_scan(self.upc, {"title": "Milk"}, [], 1)
-        self.assertEqual(len(self.db.recent_edits(limit=4)), 4)
+        self.assertEqual(len(self.db.recent_edits()), 10)
+        self.assertEqual(len(self.db.recent_edits(limit=10)), 10)
         self.db.history_user = "bob"
         self.db.history_actor_name = "Bob"
         self.assertEqual(self.db.recent_edits(4), [])

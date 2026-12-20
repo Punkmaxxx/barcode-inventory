@@ -971,6 +971,7 @@ CREATE TABLE IF NOT EXISTS products (
     nutriments       TEXT DEFAULT '',
     lookup_status    TEXT DEFAULT 'not_found',   -- found | not_found
     lookup_sources   TEXT DEFAULT '',            -- csv of providers that hit
+    lookup_attempted_at TEXT DEFAULT '',          -- last completed local lookup attempt
     quantity_on_hand INTEGER DEFAULT 0,
     last_scanned_at  TEXT DEFAULT '',
     created_at       TEXT DEFAULT '',
@@ -1004,6 +1005,44 @@ CREATE TABLE IF NOT EXISTS edit_history (
 );
 CREATE INDEX IF NOT EXISTS idx_edit_history_user ON edit_history(username, id DESC);
 """
+
+
+def move_product_to_database(source: "InventoryDB", dest: "InventoryDB",
+                             code: str, discontinued=None) -> dict:
+    """Move one product row from source DB to destination DB locally.
+
+    Destination must not already have an active row for this UPC. Source row
+    is removed after the destination insert succeeds; source cleanup is
+    best-effort rollback if the delete fails. Metadata/stock fields are copied.
+    """
+    code = str(code or "").strip()
+    row = source.get(code)
+    if row is None:
+        raise LookupError(f"Product {code} not found in source database")
+    existing = dest.get(code)
+    if existing is not None:
+        raise ValueError(f"UPC {code} already exists in destination database")
+    rec = dict(row)
+    rec.pop("rev", None)
+    rec["created_by"] = rec.get("created_by") or ""
+    rec["updated_by"] = ""
+    if discontinued is not None:
+        rec["discontinued"] = coerce_flag_safe(discontinued, "discontinued")
+    result = dest.import_product(rec, overwrite=False)
+    if result != "added":
+        raise ValueError(f"Could not add UPC {code} to destination database")
+    try:
+        deleted = InventoryDB.delete(source, code, history=False)
+        if not deleted:
+            # Undo the destination insert if the source row vanished won't happen.
+            raise RuntimeError(f"Could not remove UPC {code} from source database")
+    except Exception:
+        try:
+            InventoryDB.delete(dest, code, history=False)
+        except Exception:
+            pass
+        raise
+    return dict(rec)
 
 
 def desktop_history_user() -> str:
@@ -1480,14 +1519,14 @@ class InventoryDB:
         label = {"quantity": "Quantity", "scan": "Scan", "edit": "Edit"}.get(kind, "Edit")
         return f"{label} · {title} (UPC {upc})" + (" — " + ", ".join(bits) if bits else "")
 
-    def recent_edits(self, limit: int = 4, username: str | None = None) -> list[dict]:
+    def recent_edits(self, limit: int = 10, username: str | None = None) -> list[dict]:
         """Newest-first recent edits for the current desktop user."""
         username = (username or self.history_username()).strip().lower()
         with self._lock:
             rows = self.conn.execute(
                 "SELECT id, action, target, summary, actor, created_at, changes_json "
                 "FROM edit_history WHERE username = ? ORDER BY id DESC LIMIT ?",
-                (username, max(1, min(int(limit or 4), 20))),
+                (username, max(1, min(int(limit or 10), 20))),
             ).fetchall()
         out = []
         for row in rows:
@@ -1588,6 +1627,30 @@ class InventoryDB:
             self.conn.commit()
         return True, msg
 
+    def undo_history_entries(self, history_ids, username: str | None = None) -> tuple[bool, str]:
+        """Undo several selected history entries newest-first.
+
+        Returns (all_succeeded, message). Stops at the first conflict and
+        reports how many succeeded so the caller can refresh the list.
+        """
+        ordered = sorted({int(h) for h in history_ids if str(h).strip()}, reverse=True)
+        if not ordered:
+            return False, "Select at least one edit to undo."
+        succeeded = 0
+        message = ""
+        for history_id in ordered:
+            ok, msg = self.undo_history_entry(history_id, username)
+            if not ok:
+                if succeeded:
+                    return False, (f"Undid {succeeded} of {len(ordered)} selected change(s). "
+                                   f"{msg}")
+                return False, msg
+            succeeded += 1
+            message = msg
+        if len(ordered) == 1:
+            return True, message
+        return True, f"Undid {succeeded} selected change(s)."
+
     def restore_product(self, rec: dict) -> bool:
         """Restore a full product snapshot (used when undoing a delete)."""
         if not isinstance(rec, dict) or not str(rec.get("upc") or "").strip():
@@ -1659,6 +1722,11 @@ class InventoryDB:
                 "ALTER TABLE products ADD COLUMN discontinued "
                 "INTEGER NOT NULL DEFAULT 0")
             cols.add("discontinued")
+        if "lookup_attempted_at" not in cols:
+            self.conn.execute(
+                "ALTER TABLE products ADD COLUMN lookup_attempted_at "
+                "TEXT DEFAULT ''")
+            cols.add("lookup_attempted_at")
         if legacy and ("srp" in cols):
             if "highest_price" in cols and "lowest_price" in cols:
                 self.conn.execute(
@@ -1808,6 +1876,14 @@ class InventoryDB:
                 (code, now))
             self.conn.commit()
             return cur.rowcount > 0
+
+    def mark_lookup_attempted(self, code: str) -> None:
+        """Record that this UPC's online lookup finished (found or not)."""
+        with self._lock:
+            self.conn.execute(
+                "UPDATE products SET lookup_attempted_at = ? WHERE upc = ?",
+                (self._now(), code))
+            self.conn.commit()
 
     def dequeue_lookup(self, code: str) -> bool:
         """Remove a UPC from this database's pending lookup queue."""

@@ -44,6 +44,7 @@ from inventory_db import (ALL_FIELDS, DEFAULT_CATEGORIES,
                           CategoryRegistry, FLAG_FIELDS, INTEGER_FIELDS,
                           MAX_QUANTITY, PRICE_FIELDS, TEXT_FIELDS,
                           InventoryDB, coerce_flag_safe, csv_safe,
+                          move_product_to_database,
                           display_label, gs1_verified_url, is_valid_gtin,
                           lookup_chain, normalize_code, slugify)
 
@@ -179,6 +180,7 @@ def is_rapid_sequence(times, max_gap: float = 0.08) -> bool:
 # ── Table sorting ────────────────────────────────────────────────────
 
 NO_CATEGORY_LABEL = "— No category —"
+ALL_DATABASES_LABEL = "All databases"
 
 SORT_KEYS = {
     "upc": lambda r: (r.get("upc") or "").lower(),
@@ -190,6 +192,7 @@ SORT_KEYS = {
     "cost": lambda r: float(r.get("cost") or 0),
     "qty": lambda r: int(r.get("quantity_on_hand") or 0),
     "status": lambda r: (r.get("lookup_status") or "").lower(),
+    "database": lambda r: (r.get("_db_label") or "").lower(),
 }
 
 
@@ -1573,7 +1576,7 @@ class LiveInventoryDB(InventoryDB):
 
 
 class UndoHistoryDialog(tk.Toplevel):
-    """Modal query window listing the last four edits for this desktop user."""
+    """Modal query window listing the last ten edits for this desktop user."""
 
     def __init__(self, parent, db, on_undone=None):
         super().__init__(parent)
@@ -1595,8 +1598,8 @@ class UndoHistoryDialog(tk.Toplevel):
         ).pack(anchor="w")
         actor = db.history_actor()
         self.who_var = tk.StringVar(
-            value=f"Showing the last 4 edits by {actor} in this database. "
-                  "Select one change to undo."
+            value=f"Showing the last 10 edits by {actor} in this database. "
+                  "Select one or more changes (Ctrl/Shift-click) to undo."
         )
         tk.Label(wrap, textvariable=self.who_var, font=MAC["font"] + (11,),
                  fg=MAC["secondary"], bg=MAC["bg"]).pack(anchor="w", pady=(3, 10))
@@ -1605,7 +1608,7 @@ class UndoHistoryDialog(tk.Toplevel):
         table.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(
             table, columns=("when", "change"), show="headings",
-            height=6, selectmode="browse",
+            height=6, selectmode="extended",
         )
         self.tree.heading("when", text="When", anchor="w")
         self.tree.heading("change", text="Change", anchor="w")
@@ -1627,7 +1630,7 @@ class UndoHistoryDialog(tk.Toplevel):
         buttons = tk.Frame(wrap, bg=MAC["bg"])
         buttons.pack(fill="x")
         self.undo_btn = tk.Button(
-            buttons, text="Undo selected change", command=self._undo_selected,
+            buttons, text="Undo selected change(s)", command=self._undo_selected,
             font=MAC["font"] + (11, "bold"), bg=MAC["accent"], fg="white",
             relief="flat", borderwidth=0, padx=14, pady=5, cursor="hand2",
             state="disabled",
@@ -1664,7 +1667,7 @@ class UndoHistoryDialog(tk.Toplevel):
         for iid in self.tree.get_children():
             self.tree.delete(iid)
         self._by_iid.clear()
-        entries = self.db.recent_edits(limit=4)
+        entries = self.db.recent_edits(limit=10)
         if not entries:
             self.status_var.set(
                 f"No recent edits by {self.db.history_actor()} in this database."
@@ -1678,7 +1681,10 @@ class UndoHistoryDialog(tk.Toplevel):
             summary = entry.get("summary") or entry.get("action") or ""
             self.tree.insert("", "end", iid=iid, values=(when, summary))
             self._by_iid[iid] = int(entry["id"])
-        self.status_var.set(f"{len(entries)} recent edit(s). Select one and press Undo selected change.")
+        self.status_var.set(
+            f"{len(entries)} recent edit(s). Select one or more (Ctrl/Shift-click) "
+            "and press Undo selected change(s)."
+        )
         self.status_label.configure(fg=MAC["secondary"])
         self.undo_btn.configure(state="disabled")
 
@@ -1690,11 +1696,11 @@ class UndoHistoryDialog(tk.Toplevel):
         selection = self.tree.selection()
         if not selection:
             return
-        history_id = self._by_iid.get(selection[0])
-        if history_id is None:
+        ids = [self._by_iid[iid] for iid in selection if iid in self._by_iid]
+        if not ids:
             return
         self.undo_btn.configure(state="disabled")
-        ok, message = self.db.undo_history_entry(history_id)
+        ok, message = self.db.undo_history_entries(ids)
         self.status_var.set(message)
         self.status_label.configure(fg=(MAC["green"] if ok else MAC["red"]))
         if self.on_undone is not None:
@@ -1702,10 +1708,10 @@ class UndoHistoryDialog(tk.Toplevel):
                 self.on_undone(ok, message)
             except Exception:
                 pass
-        if ok:
+        if ids:
             self.refresh()
             self.status_var.set(message)
-            self.status_label.configure(fg=MAC["green"])
+            self.status_label.configure(fg=(MAC["green"] if ok else MAC["red"]))
 
 
 # ── Main app ─────────────────────────────────────────────────────────
@@ -1744,6 +1750,8 @@ class ScannerApp:
         self._last_scan = (None, 0.0)
         self.audit_mode: bool = False
         self.inventory_audit_mode: bool = False
+        self._all_databases_mode: bool = False
+        self._all_rows: list[dict] = []
         self._audit_marks: dict[str, dict[str, set[str]]] = {}
         self._inventory_audit_popup = None
         self._sync_data_dialog = None
@@ -1879,6 +1887,7 @@ class ScannerApp:
             ("−1 Qty", lambda: self._adjust_qty(-1)),
             ("⌫ Delete", self._delete_selected),
         ]
+        self.action_buttons = []
         for text, cmd in actions:
             btn = tk.Button(toolbar, text=text, command=cmd,
                             font=MAC["font"] + (11,),
@@ -1888,17 +1897,18 @@ class ScannerApp:
             btn.pack(side="left", padx=(0, 4))
             btn.bind("<Enter>", lambda e, b=btn: b.configure(bg=MAC["separator"]))
             btn.bind("<Leave>", lambda e, b=btn: b.configure(bg=MAC["card"]))
+            self.action_buttons.append(btn)
 
         # Export
-        export_btn = tk.Button(toolbar, text="Export",
+        self.export_btn = tk.Button(toolbar, text="Export",
                                command=self._show_export_menu,
                                font=MAC["font"] + (11,),
                                bg=MAC["card"], fg=MAC["accent"],
                                relief="flat", borderwidth=0,
                                padx=10, pady=2, cursor="hand2")
-        export_btn.pack(side="right")
-        export_btn.bind("<Enter>", lambda e: export_btn.configure(bg=MAC["separator"]))
-        export_btn.bind("<Leave>", lambda e: export_btn.configure(bg=MAC["card"]))
+        self.export_btn.pack(side="right")
+        self.export_btn.bind("<Enter>", lambda e: self.export_btn.configure(bg=MAC["separator"]))
+        self.export_btn.bind("<Leave>", lambda e: self.export_btn.configure(bg=MAC["card"]))
 
         # Audit buttons on their own row below database selection
         self.audit_row = tk.Frame(root, bg=MAC["bg"])
@@ -1934,7 +1944,7 @@ class ScannerApp:
         self.undo_btn.bind("<Enter>", lambda e: self.undo_btn.configure(bg=MAC["separator"]))
         self.undo_btn.bind("<Leave>", lambda e: self.undo_btn.configure(bg=MAC["card"]))
         self.bulk_cat_btn = tk.Button(
-            self.audit_row, text="Move to:", command=self._bulk_category_selected,
+            self.audit_row, text="Move to:", command=self._move_selected_database,
             font=MAC["font"] + (11,), bg=MAC["card"], fg=MAC["text"],
             relief="flat", borderwidth=0, padx=10, pady=2, cursor="hand2")
         self.bulk_cat_btn.pack(side="left", padx=(0, 4))
@@ -2046,10 +2056,10 @@ class ScannerApp:
         table_frame.pack(fill="both", expand=True, padx=24, pady=(10, 0))
 
         cols = ("upc", "title", "brand", "category", "size", "srp", "cost",
-                "qty", "status")
+                "qty", "status", "database")
         headings = ("UPC/EAN", "Product", "Brand", "Category", "Size", "SRP",
-                    "Cost", "Qty", "Lookup")
-        widths = (112, 195, 88, 112, 58, 58, 58, 44, 78)
+                    "Cost", "Qty", "Lookup", "Database")
+        widths = (112, 195, 88, 112, 58, 58, 58, 44, 78, 100)
         self.tree = ttk.Treeview(table_frame, columns=cols,
                                  show="headings", height=14, style="Treeview",
                                  selectmode="extended")
@@ -2062,6 +2072,7 @@ class ScannerApp:
         self.tree.column("cost", anchor="e", width=58)
         self.tree.column("qty", anchor="center", width=44)
         self.tree.column("status", anchor="center", width=78)
+        self.tree.column("database", anchor="w", width=100)
 
         scroll = ttk.Scrollbar(table_frame, orient="vertical",
                                command=self.tree.yview)
@@ -2122,7 +2133,15 @@ class ScannerApp:
         self.log_text.configure(state="disabled")
 
     def update_stats(self) -> None:
-        s = self.db.stats()
+        if self._is_all_databases():
+            rows = self._all_rows or []
+            s = {
+                "products": len(rows),
+                "identified": sum(1 for r in rows if r.get("lookup_status") == "found"),
+                "units": sum(int(r.get("quantity_on_hand") or 0) for r in rows),
+            }
+        else:
+            s = self.db.stats()
         self.stats_var.set(
             f"{s['products']} products  ·  {s['identified']} identified  ·  "
             f"{s['units']} units on hand")
@@ -2154,6 +2173,8 @@ class ScannerApp:
         return new_rows, missing_rows
 
     def _show_audit_anomalies(self) -> None:
+        if self._guard_all_databases("run audits"):
+            return
         """Popup listing new audit additions and unscanned existing items."""
         slug = self._current_slug()
         new_rows, missing_rows = self._audit_rows(slug)
@@ -2234,6 +2255,11 @@ class ScannerApp:
                 pass
 
     def refresh_list(self, prefer_code: str | None = None) -> None:
+        if self._is_all_databases():
+            if not self._all_rows:
+                self._all_rows = self._collect_all_database_rows()
+            self._refresh_all_databases_list(prefer_code)
+            return
         self._close_inline_category_editor()
         query = self.search_var.get() if hasattr(self, "search_var") else ""
         rows = self.db.search(query, limit=1000)
@@ -2258,7 +2284,8 @@ class ScannerApp:
                 r["upc"], title, r["brand"],
                 r["category"], r["size"], fmt_price(r.get("srp")),
                 fmt_price(r.get("cost")), r["quantity_on_hand"],
-                "✓ found" if r["lookup_status"] == "found" else "? unknown"))
+                "✓ found" if r["lookup_status"] == "found" else "? unknown",
+                r.get("_db_label") or self.label))
         if prefer_code and self.tree.exists(prefer_code):
             self.tree.selection_set(prefer_code)
             self.tree.focus(prefer_code)
@@ -2321,6 +2348,13 @@ class ScannerApp:
 
     def _sync_discontinued_control(self) -> None:
         """Reflect the selected row(s) discontinued flag in the quick checkbox."""
+        if self._is_all_databases():
+            check = getattr(self, "discontinued_check", None)
+            var = getattr(self, "discontinued_var", None)
+            if check is not None and var is not None:
+                var.set(False)
+                check.configure(state="disabled")
+            return
         check = getattr(self, "discontinued_check", None)
         var = getattr(self, "discontinued_var", None)
         if check is None or var is None:
@@ -2340,6 +2374,8 @@ class ScannerApp:
         var.set(bool(flags) and all(flags))
 
     def _toggle_discontinued_selected(self) -> None:
+        if self._guard_all_databases("edit products"):
+            return
         """Mark selected product(s) discontinued or active again; rows are kept."""
         codes = self._selected_codes()
         if not codes:
@@ -2378,6 +2414,13 @@ class ScannerApp:
                 self._on_tree_selection()
 
     def _on_tree_selection(self, event=None) -> None:
+        if self._is_all_databases():
+            if hasattr(self, "table_cat_combo"):
+                self.table_cat_var.set("")
+                self.table_cat_combo.configure(state="disabled")
+            if hasattr(self, "discontinued_check"):
+                self.discontinued_check.configure(state="disabled")
+            return
         self._sync_discontinued_control()
         code = self._selected_code()
         if not code:
@@ -2395,6 +2438,8 @@ class ScannerApp:
         self.table_cat_combo.configure(state="readonly")
 
     def _set_category_for_code(self, code: str, category: str) -> bool:
+        if self._guard_all_databases("edit categories"):
+            return False
         """Validate + save a category for one row (shared by picker and inline cell)."""
         if category and category not in self.category_reg.list_categories():
             self._log(f"{code}: invalid category {category!r}; not saved")
@@ -2417,6 +2462,8 @@ class ScannerApp:
         return True
 
     def _apply_category_from_table(self, event=None) -> None:
+        if self._guard_all_databases("edit categories"):
+            return
         codes = self._selected_codes()
         if not codes:
             self._log("Select a product row first.")
@@ -2426,6 +2473,8 @@ class ScannerApp:
         self._set_category_for_codes(codes, category)
 
     def _set_category_for_codes(self, codes: list[str], category: str) -> int:
+        if self._guard_all_databases("edit categories"):
+            return 0
         """Validate + save a category for one or more selected rows."""
         if category:
             match = next((c for c in self.category_reg.list_categories()
@@ -2479,31 +2528,32 @@ class ScannerApp:
             self.tree.focus(codes[0])
             self._on_tree_selection()
 
-    def _bulk_category_selected(self) -> None:
+    def _move_selected_database(self) -> None:
+        if self._guard_all_databases("move products"):
+            return
         codes = self._selected_codes()
         if not codes:
             self._log("Select at least one product row first.")
             return
-        values = [NO_CATEGORY_LABEL] + list(self.category_reg.list_categories())
-        rows = [self.db.get(code) for code in codes]
-        for row in rows:
-            cat = (row or {}).get("category") or ""
-            if cat and cat not in values:
-                values.append(cat)
-        first_cat = ((rows[0] or {}).get("category") or "") if rows else ""
+        current_slug = self._current_slug()
+        labels = [lbl for lbl in self.registry.list_labels()
+                  if slugify(lbl) != current_slug]
+        if not labels:
+            self._log("No other aisle database exists yet — create one with Edit databases first.")
+            return
         dialog = tk.Toplevel(self.root)
-        dialog.title("Move to category")
+        dialog.title("Move to another aisle database")
         dialog.configure(bg=MAC["card"])
-        dialog.geometry("500x235")
+        dialog.geometry("540x245")
         dialog.resizable(False, False)
         dialog.transient(self.root)
         noun = "product" if len(codes) == 1 else "products"
         tk.Label(dialog,
-                 text=f"Move {len(codes)} selected {noun} to category:",
+                 text=f"Move {len(codes)} selected {noun} from '{self.label}' to another aisle database:",
                  font=MAC["font"] + (12,), fg=MAC["text"], bg=MAC["card"],
-                 anchor="w").pack(fill="x", padx=20, pady=(18, 6))
-        var = tk.StringVar(value=first_cat if first_cat else NO_CATEGORY_LABEL)
-        combo = ttk.Combobox(dialog, textvariable=var, values=values,
+                 anchor="w", wraplength=500, justify="left").pack(fill="x", padx=20, pady=(18, 6))
+        var = tk.StringVar(value=labels[0])
+        combo = ttk.Combobox(dialog, textvariable=var, values=labels,
                              state="readonly", width=40,
                              font=MAC["font"] + (11,))
         combo.pack(fill="x", padx=20, pady=4)
@@ -2512,15 +2562,15 @@ class ScannerApp:
                  font=MAC["font"] + (10,), fg=MAC["tertiary"], bg=MAC["card"],
                  anchor="w").pack(fill="x", padx=20, pady=(4, 0))
         tk.Label(dialog,
-                 text="Moves every selected product to the chosen category (or clears it with — No category —).",
+                 text="Moves the selected products out of this database and into the chosen aisle database; "
+                      "existing categories/prices/stock are preserved. A UPC already active in the destination is refused.",
                  font=MAC["font"] + (10,), fg=MAC["tertiary"], bg=MAC["card"],
-                 anchor="w", wraplength=460).pack(fill="x", padx=20, pady=(2, 0))
+                 anchor="w", wraplength=500, justify="left").pack(fill="x", padx=20, pady=(2, 0))
 
         def apply() -> None:
             chosen = var.get()
-            category = "" if chosen == NO_CATEGORY_LABEL else chosen
             dialog.destroy()
-            self._set_category_for_codes(codes, category)
+            self.move_selected_to_database(chosen, codes)
 
         btn_row = tk.Frame(dialog, bg=MAC["card"])
         btn_row.pack(fill="x", padx=20, pady=(14, 0))
@@ -2538,10 +2588,99 @@ class ScannerApp:
         cancel_btn.pack(side="right", padx=(0, 6))
         cancel_btn.bind("<Enter>", lambda e: cancel_btn.configure(bg=MAC["separator"]))
         cancel_btn.bind("<Leave>", lambda e: cancel_btn.configure(bg=MAC["card"]))
-        combo.bind("<Return>", lambda e: apply())
         dialog.bind("<Escape>", lambda e: dialog.destroy())
         dialog.after(30, combo.focus_set)
 
+    def move_selected_to_database(self, target_label: str, codes: list[str] | None = None) -> dict:
+        """Move selected rows from the current aisle DB to another aisle DB."""
+        codes = list(codes if codes is not None else self._selected_codes())
+        if not codes:
+            self._log("Select at least one product row first.")
+            return {"moved": 0, "failed": 0, "errors": ["No products selected"]}
+        current_slug = self._current_slug()
+        target_slug = slugify(target_label)
+        labels = self.registry.list_labels()
+        target_match = next((lbl for lbl in labels if slugify(lbl) == target_slug), None)
+        if not target_match or target_slug == current_slug:
+            msg = f"Choose another existing aisle database (not '{self.label}')."
+            self._log(msg)
+            return {"moved": 0, "failed": len(codes), "errors": [msg]}
+        moved: list[str] = []
+        errors: list[str] = []
+        if self.live_mode:
+            cfg = getattr(self, "_live_cfg", None)
+            if cfg is None:
+                msg = "Cloud settings missing for Live Mode move."
+                self._log(msg)
+                return {"moved": 0, "failed": len(codes), "errors": [msg]}
+            for code in codes:
+                row = self.db.get(code)
+                if row is None:
+                    errors.append(f"{code}: not found")
+                    continue
+                path = (f"/api/inventory/products/{urllib.parse.quote(code, safe='')}/move"
+                        f"?db={urllib.parse.quote(current_slug, safe='')}")
+                payload = {"from_db": current_slug, "to_db": target_slug,
+                           "base_rev": int(row.get("rev") or 0),
+                           "op_id": self._live_op_id("move")}
+                try:
+                    data = cloud_sync.live_request(cfg, "POST", path, payload, timeout=20)
+                    prod = (data or {}).get("product")
+                    if prod:
+                        self._mirror_import(target_slug, prod)
+                    InventoryDB.delete(self.db, code, history=False)
+                    moved.append(code)
+                except Exception as exc:
+                    errors.append(f"{code}: {exc}")
+            if moved:
+                self._log(f"Moved {len(moved)} product(s) from '{self.label}' to '{target_match}' (live).")
+            for err in errors[:6]:
+                self._log(f"Move failed for {err}")
+            self.refresh_list()
+            self._on_tree_selection()
+            return {"moved": len(moved), "failed": len(errors), "errors": errors}
+        if self.cloud_agent is not None and not self.registry.exists(target_match):
+            msg = f"Destination database '{target_match}' is unavailable locally."
+            self._log(msg)
+            return {"moved": 0, "failed": len(codes), "errors": [msg]}
+        dest_db = self.registry.open(target_match)
+        try:
+            for code in codes:
+                row = self.db.get(code)
+                if row is None:
+                    errors.append(f"{code}: not found")
+                    continue
+                try:
+                    move_product_to_database(self.db, dest_db, code)
+                except Exception as exc:
+                    errors.append(f"{code}: {exc}")
+                    continue
+                moved.append(code)
+                if self.cloud_agent is not None:
+                    try:
+                        self.cloud_agent.enqueue_move(
+                            current_slug, target_slug, code,
+                            base_rev=int(row.get("rev") or 0))
+                    except Exception as exc:
+                        self._log(f"Queued cloud move failed for {code}: {exc}")
+        finally:
+            try:
+                dest_db.close()
+            except Exception:
+                pass
+        if moved:
+            self._log(f"Moved {len(moved)} product(s) from '{self.label}' to '{target_match}'.")
+            self.refresh_list(prefer_code=moved[0] if moved else None)
+            self._on_tree_selection()
+        if errors:
+            for err in errors[:6]:
+                self._log(f"Move failed for {err}")
+            if len(errors) > 6:
+                self._log(f"… {len(errors) - 6} more move failure(s).")
+        return {"moved": len(moved), "failed": len(errors), "errors": errors}
+
+    # ------------------------------------------------------------------
+    # Category management (rename / delete)
     # ------------------------------------------------------------------
     # Category management (rename / delete)
     # ------------------------------------------------------------------
@@ -2654,7 +2793,7 @@ class ScannerApp:
             detail = ", ".join(details)
             msg = (f"Cannot delete '{name}': {used} product(s) still use it"
                    + (f" ({detail})" if detail else "")
-                   + ". Reassign them first with Move to:")
+                   + ". Change their category first in Edit product or the category cell, or delete/rename only unused categories")
             self._log(msg)
             return False, msg
         ok, removed = self.category_reg.remove(name)
@@ -2717,6 +2856,8 @@ class ScannerApp:
         return result["value"]
 
     def _manage_categories_ui(self) -> None:
+        if self._guard_all_databases("edit categories"):
+            return
         if self.live_mode:
             self._log("Unavailable in Live Mode — database/category management stays local; "
                       "exit Live Mode or use the web app.")
@@ -2875,6 +3016,8 @@ class ScannerApp:
         dialog.after(30, tree.focus_set)
 
     def _open_inline_category_editor(self, code: str) -> None:
+        if self._guard_all_databases("edit categories"):
+            return
         """Overlay a category dropdown on the category cell of a row."""
         self._close_inline_category_editor()
         row = self.db.get(code)
@@ -2948,6 +3091,8 @@ class ScannerApp:
     def _on_tree_click(self, event):
         row = self.tree.identify_row(event.y)
         col = self.tree.identify_column(event.x)
+        if self._is_all_databases():
+            return None
         if row and col == "#4":
             self.tree.selection_set(row)
             self.tree.focus(row)
@@ -2958,6 +3103,8 @@ class ScannerApp:
         return None
 
     def _on_tree_double_click(self, event):
+        if self._guard_all_databases("edit products"):
+            return "break"
         row = self.tree.identify_row(event.y)
         col = self.tree.identify_column(event.x)
         if row and col == "#4":
@@ -3074,13 +3221,143 @@ class ScannerApp:
     # ------------------------------------------------------------------
     # Labeled-database switching
     # ------------------------------------------------------------------
+    def _is_all_databases(self) -> bool:
+        return bool(getattr(self, "_all_databases_mode", False))
+
+    def _guard_all_databases(self, action: str = "edit products") -> bool:
+        if not self._is_all_databases():
+            return False
+        self._log(f"All databases is a read-only view — choose one database to {action}.")
+        return True
+
+    def _collect_all_database_rows(self) -> list[dict]:
+        """Load every active database's products into one combined read-only list."""
+        rows: list[dict] = []
+        labels = list(self.registry.list_labels())
+        if self.label not in labels:
+            labels.append(self.label)
+        cur_slug = self._current_slug()
+        for label in labels:
+            close_after = False
+            try:
+                if slugify(label) == cur_slug and getattr(self, "db", None) is not None:
+                    db = self.db
+                else:
+                    if not self.registry.exists(label):
+                        continue
+                    db = self.registry.open(label)
+                    close_after = True
+                try:
+                    products = db.all_products()
+                finally:
+                    if close_after:
+                        db.close()
+            except Exception:
+                continue
+            slug = slugify(label)
+            for raw in products:
+                row = dict(raw)
+                row["_db_label"] = label
+                row["_db_slug"] = slug
+                row["_row_key"] = f"{slug}::{row.get('upc', '')}"
+                rows.append(row)
+        return rows
+
+    @staticmethod
+    def _all_row_matches(row: dict, query: str) -> bool:
+        q = str(query or "").strip().lower()
+        if not q:
+            return True
+        return any(q in str(row.get(field) or "").lower() for field in (
+            "upc", "title", "brand", "category", "gpc_category", "_db_label", "_db_slug",
+        ))
+
+    def _refresh_all_databases_list(self, prefer_code: str | None = None) -> None:
+        self._close_inline_category_editor()
+        query = self.search_var.get() if hasattr(self, "search_var") else ""
+        rows = [r for r in self._all_rows if self._all_row_matches(r, query)]
+        if self._sort_col:
+            rows = sort_rows(rows, self._sort_col, self._sort_desc)
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        for idx, r in enumerate(rows):
+            tag = "even" if idx % 2 == 0 else "odd"
+            title = r.get("title") or "(unknown)"
+            if coerce_flag_safe(r.get("discontinued")):
+                title = "DISCONTINUED · " + title
+            self.tree.insert("", "end", iid=r["_row_key"], tags=(tag,), values=(
+                r["upc"], title, r.get("brand") or "",
+                r.get("category") or "", r.get("size") or "",
+                fmt_price(r.get("srp")), fmt_price(r.get("cost")),
+                r.get("quantity_on_hand", 0),
+                "✓ found" if r.get("lookup_status") == "found" else "? unknown",
+                r.get("_db_label") or ""))
+        if prefer_code and self.tree.exists(prefer_code):
+            self.tree.selection_set(prefer_code)
+            self.tree.focus(prefer_code)
+            self.tree.see(prefer_code)
+        self.update_stats()
+        if hasattr(self, "table_cat_combo"):
+            self._on_tree_selection()
+
+    def _set_all_databases_controls(self, active: bool) -> None:
+        state = "disabled" if active else "normal"
+        for name in ("new_db_btn", "edit_db_btn", "sync_btn", "live_btn",
+                     "audit_btn", "inventory_audit_btn", "anomalies_btn",
+                     "undo_btn", "bulk_cat_btn", "add_cat_btn",
+                     "manage_cat_btn"):
+            btn = getattr(self, name, None)
+            if btn is not None:
+                try:
+                    btn.configure(state=state)
+                except tk.TclError:
+                    pass
+        for btn in getattr(self, "action_buttons", []):
+            try:
+                btn.configure(state=state)
+            except tk.TclError:
+                pass
+        scan_entry = getattr(self, "scan_entry", None)
+        if scan_entry is not None:
+            try:
+                scan_entry.configure(state=state)
+            except tk.TclError:
+                pass
+        if active:
+            if hasattr(self, "table_cat_combo"):
+                self.table_cat_combo.configure(state="disabled")
+            if hasattr(self, "discontinued_check"):
+                self.discontinued_check.configure(state="disabled")
+        else:
+            self._on_tree_selection()
+
+    def _show_all_databases(self) -> None:
+        if self.live_mode:
+            self._log("Exit Live Mode to view all databases — Live Mode edits one database at a time.")
+            self.db_var.set(self.label)
+            return
+        self._close_inline_category_editor()
+        self._all_databases_mode = True
+        self._all_rows = self._collect_all_database_rows()
+        self.db_var.set(ALL_DATABASES_LABEL)
+        self.header_db_var.set(ALL_DATABASES_LABEL)
+        self._update_window_title()
+        self._set_all_databases_controls(True)
+        self.search_var.set("")
+        self.refresh_list()
+        self._update_queue_status()
+        self._log("Showing all databases (view only) — select a specific database to scan or edit.")
+
     def _refresh_db_choices(self) -> None:
         labels = list(self.registry.list_labels())
         if self.label not in labels:
             labels.append(self.label)
-        self.db_combo.configure(values=labels)
+        self.db_combo.configure(values=[ALL_DATABASES_LABEL] + labels)
 
     def _update_window_title(self) -> None:
+        if self._is_all_databases():
+            self.root.title(f"Barcode Inventory — {ALL_DATABASES_LABEL} (view only)")
+            return
         suffix = "  ·  LIVE MODE" if self.live_mode else ""
         if self.audit_mode:
             suffix += "  ·  AUDIT CATALOG"
@@ -3141,6 +3418,8 @@ class ScannerApp:
                 bg=MAC["green"] if self.inventory_audit_mode else MAC["card"])
 
     def _toggle_audit_mode(self) -> None:
+        if self._guard_all_databases("run audits"):
+            return
         """Toggle audit catalog mode: ignore existing UPCs, add unique ones."""
         self.audit_mode = not self.audit_mode
         if self.audit_mode:
@@ -3165,6 +3444,8 @@ class ScannerApp:
             pass
 
     def _toggle_inventory_audit_mode(self) -> None:
+        if self._guard_all_databases("run audits"):
+            return
         """Toggle Audit inventory mode: popup units-on-hand per scanned item."""
         self.inventory_audit_mode = not self.inventory_audit_mode
         if self.inventory_audit_mode:
@@ -3201,6 +3482,8 @@ class ScannerApp:
             self._log(f"{code}: could not open audit inventory popup: {exc}")
 
     def _open_sync_data_ui(self) -> None:
+        if self._guard_all_databases("sync data"):
+            return
         if self.live_mode:
             self._log("Sync Data is unavailable in Live Mode — Live Mode already mirrors the cloud database; exit Live Mode to use manual Sync Data.")
             return
@@ -3822,6 +4105,8 @@ class ScannerApp:
             self._update_queue_status()
 
     def _toggle_live_mode(self) -> None:
+        if self._guard_all_databases("use Live Mode"):
+            return
         if not self.live_mode:
             cfg = cloud_sync.load_cloud_config()
             if not cfg.configured:
@@ -3959,9 +4244,27 @@ class ScannerApp:
         the new database gets its own queue.
         """
         new_label = display_label(slugify(label))
+        leaving_all = self._is_all_databases()
+        if leaving_all:
+            self._all_databases_mode = False
+            self._all_rows = []
         if slugify(new_label) == slugify(self.label):
+            if leaving_all:
+                self._set_all_databases_controls(False)
+                self.db_var.set(self.label)
+                self.header_db_var.set(self.label)
+                self._update_window_title()
+                self.search_var.set("")
+                self.refresh_list()
+                self._update_queue_status()
+                self._log(f"Returned to database '{self.label}' (editing enabled).")
+                self.scan_entry.focus_set()
+                return
             self.db_var.set(self.label)
             return
+        if leaving_all:
+            self._set_all_databases_controls(False)
+            self._all_rows = []
         old_label = self.label
         self.db.close()
         self.db = self._open_label_db(new_label)
@@ -3978,9 +4281,15 @@ class ScannerApp:
         self.scan_entry.focus_set()
 
     def _on_db_select(self, event=None) -> None:
-        self._switch_db(self.db_var.get())
+        selected = self.db_var.get()
+        if selected == ALL_DATABASES_LABEL:
+            self._show_all_databases()
+        else:
+            self._switch_db(selected)
 
     def _add_category_ui(self) -> None:
+        if self._guard_all_databases("edit categories"):
+            return
         if self.live_mode:
             self._log("Unavailable in Live Mode — database/category management stays local; exit Live Mode or use the web app.")
             return
@@ -4049,6 +4358,8 @@ class ScannerApp:
             self._on_tree_selection()
 
     def _new_database_ui(self) -> None:
+        if self._guard_all_databases("manage databases"):
+            return
         if self.live_mode:
             self._log("Unavailable in Live Mode — database/category management stays local; exit Live Mode or use the web app.")
             return
@@ -4104,6 +4415,8 @@ class ScannerApp:
             self._switch_db(result["label"])
 
     def _edit_databases_ui(self) -> None:
+        if self._guard_all_databases("manage databases"):
+            return
         if self.live_mode:
             self._log("Unavailable in Live Mode — database/category management stays local; exit Live Mode or use the web app.")
             return
@@ -4249,6 +4562,8 @@ class ScannerApp:
             self._buf, self._times = [], []
 
     def process_scan(self, code: str) -> None:
+        if self._guard_all_databases("scan products"):
+            return
         """Record one scanned/entered code (GUI thread)."""
         code = normalize_code(code)
         if not code:
@@ -4317,6 +4632,9 @@ class ScannerApp:
 
     def _update_queue_status(self) -> None:
         """Show the lookup queue state per database in the header."""
+        if self._is_all_databases():
+            self.queue_var.set("All databases — view only")
+            return
         if self.live_mode:
             if self._live_pending:
                 self.queue_var.set(f"Live Mode: {self._live_pending} live scan(s) queued — saving to cloud…")
@@ -4414,6 +4732,21 @@ class ScannerApp:
             else:
                 rec = row
             db.dequeue_lookup(code)
+            try:
+                db.mark_lookup_attempted(code)
+            except (AttributeError, sqlite3.Error):
+                pass
+            if (not self.live_mode and same_registry
+                    and getattr(self, "cloud_agent", None) is not None):
+                try:
+                    self.cloud_agent.enqueue_lookup(
+                        db_slug, code,
+                        info if info.get("lookup_status") == "found" else {},
+                        hits or [],
+                        status=("found" if info.get("lookup_status") == "found"
+                                else "not_found"))
+                except Exception:
+                    pass
             return rec, label
         finally:
             if close_after:
@@ -4465,6 +4798,8 @@ class ScannerApp:
     # Selected-row actions
     # ------------------------------------------------------------------
     def _adjust_qty(self, delta: int) -> None:
+        if self._guard_all_databases("amend quantities"):
+            return
         codes = self._selected_codes()
         if not codes:
             self._log("Select a product row first.")
@@ -4507,6 +4842,8 @@ class ScannerApp:
         self._refresh_keep_selection(codes, prefer=codes[0] if codes else None)
 
     def _delete_selected(self) -> None:
+        if self._guard_all_databases("delete products"):
+            return
         codes = self._selected_codes()
         if not codes:
             self._log("Select a product row first.")
@@ -4583,6 +4920,8 @@ class ScannerApp:
         return True
 
     def _refresh_selected(self) -> None:
+        if self._guard_all_databases("re-lookup products"):
+            return
         codes = self._selected_codes()
         if not codes:
             self._log("Select at least one product row first.")
@@ -4618,11 +4957,19 @@ class ScannerApp:
             menu.grab_release()
 
     def _export(self, kind: str) -> None:
-        rows = self.db.all_products()
-        if not rows:
-            self._log("Nothing to export - database is empty.")
-            return
-        stem = slugify(self.label) or "inventory"
+        if self._is_all_databases():
+            rows = [{k: v for k, v in r.items() if not k.startswith("_")}
+                    for r in (self._all_rows or self._collect_all_database_rows())]
+            stem = "all-databases"
+            if not rows:
+                self._log("Nothing to export - all databases are empty.")
+                return
+        else:
+            rows = self.db.all_products()
+            if not rows:
+                self._log("Nothing to export - database is empty.")
+                return
+            stem = slugify(self.label) or "inventory"
         initial = f"{stem}.csv" if kind == "csv" else f"{stem}.json"
         path = filedialog.asksaveasfilename(
             title=f"Export inventory as {kind.upper()}", initialfile=initial,
@@ -4647,11 +4994,15 @@ class ScannerApp:
     # Details window
     # ------------------------------------------------------------------
     def show_selected_details(self) -> None:
+        if self._guard_all_databases("edit products"):
+            return
         code = self._selected_code()
         if code:
             self.show_details(code)
 
     def show_details(self, code: str) -> None:
+        if self._guard_all_databases("edit products"):
+            return
         row = self.db.get(code)
         if not row:
             return
@@ -4661,6 +5012,8 @@ class ScannerApp:
 
     def _save_product(self, upc: str, fields: dict,
                       base_fields: dict | None = None) -> tuple[bool, object]:
+        if self._guard_all_databases("edit products"):
+            return False, "All databases is a read-only view — choose one database to edit products."
         """Persist edited fields from the details dialog: (ok, row|error)."""
         before = self.db.get(upc)
         if before is None:
@@ -4686,6 +5039,8 @@ class ScannerApp:
         self._queue_refresh(code)
 
     def _show_undo_history(self) -> None:
+        if self._guard_all_databases("use Undo changes"):
+            return
         if self.live_mode:
             self._log("Undo changes is unavailable in Live Mode — switch to Local mode to undo local edits.")
             return

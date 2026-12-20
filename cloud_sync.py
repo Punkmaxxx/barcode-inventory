@@ -28,7 +28,7 @@ from pathlib import Path
 
 from inventory_db import (
     ALL_FIELDS, CategoryRegistry, DEFAULT_CATEGORIES, DatabaseRegistry,
-    InventoryDB, display_label, slugify,
+    InventoryDB, PRICE_FIELDS, TEXT_FIELDS, display_label, slugify,
 )
 
 DEFAULT_CLOUD_URL = "https://spoiled-rotten.date"
@@ -233,6 +233,77 @@ def collect_local_catalog(registry: DatabaseRegistry) -> dict:
     return {"databases": databases, "categories": categories, "products": products}
 
 
+def push_lookup_results(registry: DatabaseRegistry, cfg: CloudConfig,
+                        batch_size: int = 80, progress=None) -> dict:
+    """Propagate completed desktop lookups so cloud rows + queue match local.
+
+    Sends enrichment for found rows and queue-clearing signals for rows whose
+    lookup already finished locally (found or completed not-found; rows still
+    in the local pending_lookups queue are left alone). The Worker fills only
+    empty cloud fields and never downgrades an already-found cloud row.
+    """
+    local = collect_local_catalog(registry)
+    pending_by_slug: dict[str, set[str]] = {}
+    for label in registry.list_labels():
+        slug = slugify(label)
+        path = (registry.legacy_path if slug == "default" and registry.legacy_path.is_file()
+                else registry.path_for(label))
+        if not path.is_file():
+            continue
+        conn = sqlite3.connect("file:" + urllib.parse.quote(str(path)) + "?mode=ro",
+                               uri=True)
+        try:
+            rows = conn.execute("SELECT upc FROM pending_lookups").fetchall()
+            pending_by_slug[slug] = {str(r[0]) for r in rows}
+        except sqlite3.Error:
+            pending_by_slug[slug] = set()
+        finally:
+            conn.close()
+    items: list[dict] = []
+    for rec in local["products"]:
+        slug = str(rec.get("db_slug") or "")
+        upc = str(rec.get("upc") or "").strip()
+        if not slug or not upc:
+            continue
+        if upc in pending_by_slug.get(slug, set()):
+            continue
+        found = rec.get("lookup_status") == "found"
+        attempted = str(rec.get("lookup_attempted_at") or "").strip()
+        if not found and not attempted:
+            continue
+        info: dict = {}
+        if found:
+            for field in TEXT_FIELDS:
+                val = rec.get(field)
+                if val not in (None, ""):
+                    info[field] = str(val)
+            for field in PRICE_FIELDS:
+                val = rec.get(field)
+                if val not in (None, ""):
+                    info[field] = val
+        sources = [s.strip() for s in str(rec.get("lookup_sources") or "").split(",")
+                   if s.strip()]
+        items.append({
+            "db_slug": slug, "upc": upc,
+            "status": "found" if found else "not_found",
+            "info": info, "sources": sources, "clear_queue": True,
+        })
+    totals = {"lookups_checked": len(items), "lookups_updated": 0,
+              "lookup_queues_cleared": 0, "lookups_skipped": 0}
+    batches = [items[i:i + batch_size] for i in range(0, len(items), batch_size)]
+    sent = 0
+    for chunk in batches:
+        res = _request_json(cfg, "/api/sync/inventory/lookup", "POST",
+                            {"items": chunk})
+        totals["lookups_updated"] += int(res.get("updated") or 0)
+        totals["lookup_queues_cleared"] += int(res.get("cleared") or 0)
+        totals["lookups_skipped"] += int(res.get("skipped") or 0)
+        sent += len(chunk)
+        if progress:
+            progress(f"Pushing lookup results {sent}/{len(items)}…")
+    return totals
+
+
 def push_local_additions(registry: DatabaseRegistry, cfg: CloudConfig,
                          batch_size: int = 80, progress=None) -> dict:
     local = collect_local_catalog(registry)
@@ -255,6 +326,15 @@ def push_local_additions(registry: DatabaseRegistry, cfg: CloudConfig,
         total_pushed += len(chunk)
         if progress:
             progress(f"Pushing local additions {total_pushed}/{len(products)}…")
+    try:
+        lookups = push_lookup_results(registry, cfg, batch_size=batch_size,
+                                      progress=progress)
+        totals["lookups_checked"] = lookups["lookups_checked"]
+        totals["lookups_updated"] = lookups["lookups_updated"]
+        totals["lookup_queues_cleared"] = lookups["lookup_queues_cleared"]
+        totals["lookups_skipped"] = lookups["lookups_skipped"]
+    except Exception as exc:  # keep additive push success if lookup sync unavailable
+        totals["lookup_sync_error"] = str(exc)
     return totals
 
 
@@ -303,6 +383,11 @@ def pull_cloud_additions(registry: DatabaseRegistry, cfg: CloudConfig,
         try:
             for row in by_db.get(slug, []):
                 result = db.import_product(row, overwrite=False)
+                if row.get("lookup_status") == "found":
+                    try:
+                        db.dequeue_lookup(str(row.get("upc") or ""))
+                    except sqlite3.Error:
+                        pass
                 if result == "added":
                     prod_added += 1
                 else:

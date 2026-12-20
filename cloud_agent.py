@@ -429,6 +429,47 @@ class CloudAgent:
                 f"{urllib.parse.quote(upc, safe='')}/restore"
                 f"?db={urllib.parse.quote(db_slug, safe='')}")
 
+    def enqueue_lookup(self, db_slug: str, upc: str, info: dict | None = None,
+                       sources: list[str] | None = None,
+                       status: str = "found") -> dict:
+        """Queue a completed desktop lookup result for cloud propagation.
+
+        The Worker fills only empty cloud fields, marks lookup found when
+        appropriate, and deletes the corresponding cloud lookup-queue entry so
+        the web worker does not keep retrying items already identified locally.
+        """
+        with self.lock:
+            key = _key(db_slug, upc)
+            info = info if isinstance(info, dict) else {}
+            fields = editable_payload({
+                key_name: value for key_name, value in info.items()
+                if key_name in TEXT_FIELDS or key_name in PRICE_FIELDS
+            })
+            payload = {
+                "db_slug": db_slug, "upc": upc,
+                "status": "found" if status == "found" else "not_found",
+                "info": fields,
+                "sources": [str(x) for x in (sources or []) if str(x).strip()],
+                "clear_queue": True,
+            }
+            last = self._find_last_op_locked(key)
+            if (last is not None and last.get("kind") == "lookup"
+                    and last.get("op_id") != self._inflight_id):
+                body = dict(last.get("body") or {})
+                body.update(payload)
+                last["body"] = body
+                self._save_outbox_locked()
+                self._wake_worker()
+                self._emit_status()
+                return last
+            op = self._new_op("lookup", "POST", "/api/sync/inventory/lookup",
+                              payload, db_slug, upc)
+            self._outbox.append(op)
+            self._save_outbox_locked()
+            self._wake_worker()
+            self._emit_status()
+            return op
+
     def enqueue_edit(self, db_slug: str, upc: str, fields: dict,
                      kind: str = "edit", base_fields: dict | None = None) -> dict:
         """Queue a cloud product PATCH (field edits / absolute quantity)."""
@@ -473,6 +514,22 @@ class CloudAgent:
         return self.enqueue_edit(db_slug, upc,
                                  {"quantity_on_hand": int(quantity)},
                                  kind="qty", base_fields=base)
+
+    def enqueue_move(self, db_slug: str, to_slug: str, upc: str,
+                     base_rev: int = 0) -> dict:
+        """Queue a cloud move of one product to another aisle database."""
+        with self.lock:
+            body = {"from_db": db_slug, "to_db": to_slug,
+                    "base_rev": int(base_rev or 0)}
+            path = (f"/api/inventory/products/"
+                    f"{urllib.parse.quote(upc, safe='')}/move"
+                    f"?db={urllib.parse.quote(db_slug, safe='')}")
+            op = self._new_op("move", "POST", path, body, db_slug, upc)
+            self._outbox.append(op)
+            self._save_outbox_locked()
+            self._wake_worker()
+            self._emit_status()
+            return op
 
     def enqueue_delete(self, db_slug: str, upc: str) -> dict:
         """Queue a cloud product delete, superseding pending local ops for it."""
@@ -664,6 +721,11 @@ class CloudAgent:
                                     changed.add(slug)
                             continue
                         cloud_keys.add(key)
+                        if p.get("lookup_status") == "found":
+                            try:
+                                db.dequeue_lookup(upc)
+                            except sqlite3.Error:
+                                pass
                         if local is None:
                             if db.import_product(p, overwrite=False) == "added":
                                 summary["products_added"] += 1
@@ -891,6 +953,43 @@ class CloudAgent:
         slug = str(op.get("db_slug") or "")
         upc = str(op.get("upc") or "")
         key = _key(slug, upc)
+        if kind == "lookup":
+            results = (resp or {}).get("results") if isinstance(resp, dict) else None
+            if isinstance(results, list) and results:
+                entry = next((r for r in results if isinstance(r, dict)
+                              and str(r.get("db_slug")) == slug
+                              and str(r.get("upc")) == upc), results[0])
+                if isinstance(entry, dict):
+                    resp = {"product": entry.get("product")}
+        if kind == "move":
+            to_slug = str((op.get("body") or {}).get("to_db")
+                          or (resp or {}).get("to_db") or "")
+            product = (resp or {}).get("product")
+            with self.lock:
+                st = self._state
+                ck = set(st.get("cloud_keys") or [])
+                ck.discard(key)
+                if to_slug and upc:
+                    ck.add(_key(to_slug, upc))
+                st["cloud_keys"] = sorted(ck)
+                st["updated_at"] = _now_iso()
+                self._state = st
+                cloud_sync.save_sync_state(self.registry, st)
+            if to_slug and upc:
+                try:
+                    dest_path = cloud_sync.local_db_path(self.registry, to_slug)
+                    db = InventoryDB(str(dest_path))
+                    try:
+                        if isinstance(product, dict) and product.get("upc"):
+                            db.import_product(product, overwrite=True)
+                        else:
+                            db.update_cloud_meta(
+                                upc, int((product or {}).get("rev") or 0))
+                    finally:
+                        db.close()
+                except (sqlite3.Error, OSError):
+                    pass
+            return f"Cloud move synced: {upc} moved from {slug} to {to_slug or '?'}"
         with self.lock:
             st = self._state
             ck = set(st.get("cloud_keys") or [])
@@ -927,7 +1026,7 @@ class CloudAgent:
                     elif kind != "delete":
                         local_row = db.get(upc)
                         if local_row is not None:
-                            if not pending_edit and kind == "scan":
+                            if not pending_edit and kind in ("scan", "lookup"):
                                 info: dict = {}
                                 for field in TEXT_FIELDS:
                                     val = product.get(field)
@@ -978,6 +1077,11 @@ class CloudAgent:
                                         }, history=False)
                                     except (TypeError, ValueError):
                                         pass
+                            if product.get("lookup_status") == "found":
+                                try:
+                                    db.dequeue_lookup(upc)
+                                except sqlite3.Error:
+                                    pass
                             db.update_cloud_meta(
                                 upc, int(product.get("rev") or 0),
                                 created_by=(str(product.get("created_by"))

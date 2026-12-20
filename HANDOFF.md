@@ -21,7 +21,25 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
-- `python3 -m unittest test_inventory`: **124/124 tests pass** (and clean under
+- **Multi-select Undo + All databases view + latest parity fixes (2026-12-20)** —
+  Undo changes… now lists the last 10 edits per user/database and selects
+  multiple entries (`selectmode="extended"` in desktop Treeview; newest-first
+  undo via `undo_history_entries`, stopping at first conflict and reporting
+  partial success). The Database dropdown has a read-only **All databases**
+  view combining every active aisle DB with a Database column, combined stats,
+  search/sort and combined CSV/JSON export; duplicate UPCs remain distinct by
+  `slug::upc` row keys, and scan/edit/delete/move/undo/sync/audit controls are
+  disabled until a specific DB is selected. Move to: now moves products to
+  another aisle database (not category); web/laptop inventory row clicks only
+  highlight, checkboxes are the sole multi-select trigger, phone cards show
+  plain-text category, and the lookup queue sync endpoint clears cloud/local
+  queues after desktop identification. Tests: **inventory 135/135**,
+  **web 62/62**, **spoilage 36/36**; deployed Worker
+  `28c346f4-b82c-4194-9f33-4fdfc20d71b1` (shell v21) verified live, including
+  authenticated production All databases view over 4,188 products. Older
+  entries below are historical snapshots — where they say last 4 / Move to:
+  category, the current behavior is last 10 + multi-select / Move to database.
+- `python3 -m unittest test_inventory`: **135/135 tests pass** (and clean under
   `-W error::ResourceWarning` since 2026-12-18, after closing unclosed
   `HTTPError` response bodies in the provider 404 paths, `lookup_chain`'s
   exception handler, and `cloud_sync.py` HTTP errors).
