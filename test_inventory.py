@@ -3896,6 +3896,10 @@ class TestWorkflowGui(unittest.TestCase):
         self.assertIn("mgr1", win.user_var.get())
         self.assertEqual(len(win.tasks_tree.get_children()), 1)
         self.assertEqual(len(win.inbox_tree.get_children()), 1)
+        self.assertFalse(win.inbox_show_read_var.get())
+        win.inbox_show_read_var.set(True); win.load_inbox()
+        self.assertTrue(win.inbox_show_read_var.get())
+        win.inbox_show_read_var.set(False); win.load_inbox()
         self.assertEqual(len(win.activity_tree.get_children()), 1)
         # Users tab hidden for manager.
         self.assertNotIn(str(win._users_tab_frame), [str(t) for t in win.notebook.tabs()])

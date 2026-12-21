@@ -390,6 +390,8 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
         ttk.Button(bar, text="Mark read", command=self._mark_selected_read).pack(side="left", padx=(6, 0))
         ttk.Button(bar, text="Mark all read", command=self._mark_all_read).pack(side="left", padx=(6, 0))
         ttk.Button(bar, text="Open task", command=self._open_inbox_task).pack(side="left", padx=(6, 0))
+        self.inbox_show_read_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text="Show read", variable=self.inbox_show_read_var, command=self.load_inbox).pack(side="left", padx=(6, 0))
         self.unread_var = tk.StringVar(value="")
         tk.Label(bar, textvariable=self.unread_var, fg="#666666").pack(side="left", padx=(12, 0))
         frame, self.inbox_tree = _make_tree(
@@ -617,7 +619,7 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
         if not self.identity:
             return
         try:
-            data = self.client.inbox(limit=100)
+            data = self.client.inbox(limit=100, unread_only=not bool(self.inbox_show_read_var.get()))
         except WorkflowError as exc:
             self._set_status(str(exc))
             return
