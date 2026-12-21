@@ -21,6 +21,35 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
+- **Price batches layer (2026-12-20)** — staged SRP/Cost price-change
+  workbench landed across web and desktop, intentionally operating only on the
+  cloud inventory catalog (no CoPOS reads/writes yet; suitable for later
+  `copos-bridge` translation/export). D1 migration `0014_price_batches.sql`
+  adds `price_batches` (status draft/approved/scheduled/applied/rolled_back,
+  effective_date, approval/apply/rollback attribution, rev/CAS) and
+  `price_batch_lines` (aisle+UPC, product title snapshot, new/base/prev
+  SRP+Cost, result/detail, per-line timestamps). Applied to production after a
+  20 MB pre-0014 export; `d1_migrations` now has 14 rows. Manager/admin create
+  drafts and add/remove lines on aisles they can write; admin approves, applies
+  and rolls back. Approve with no date -> `approved`; future date -> `scheduled`;
+  due scheduled batches auto-apply via the scheduled cron (`runScheduledTask` +
+  `applyDuePriceBatches`) and lazily on price-batch GET, and manual apply is
+  blocked before the effective date. Apply updates only entered SRP/Cost fields
+  (other fields preserved, rev bump), snapshots previous values at apply time;
+  rollback restores them unless a product changed since apply (that line is
+  marked conflict/skipped). Desktop shared `price_batches_ui.py` + client
+  methods + **Price batches…** button in WorkflowWindow; web shared
+  `public/price-batches.js` + `.css` loaded on `/inventory/` and `/spoilage/`
+  with header **Price batches** button (admin/manager only). Latest deployed
+  Worker **`c5ca11ea-13f2-4b4e-a6f2-aaffaf9929cb`**, shell cache
+  `spoiled-rotten-shell-v28`; live read-only checks: `/api/price-batches`
+  401 unauth / 200 admin (0 batches), web modal/new-draft form rendered, desktop
+  PriceBatchesWindow logged in read-only showing 0 batches (no production
+  writes). Tests: web **76/76** (+3 price-batch suites), inventory **149/149**,
+  spoilage **39/39**, copos-bridge **48/48**, copos-sim **42/42**. Next roadmap
+  under the no-CoPOS-integration-yet constraint: replenishment/par suggestions
+  from inventory+spoilage with CoPOS sales/movement adapter stubs, then
+  analytics; keep pricing/drafts in the clean translation contract.
 - **Multi-user workflow layer (2026-12-20)** — shared web + desktop
   workflow layer landed. D1 migration `0013_workflow.sql` adds `users.email`,
   `users.aisles_restricted`, `users.notify_email` and tables `user_aisles`,
@@ -42,8 +71,8 @@
   `/api/workflow/users|directory|tasks|notes|inbox`, per-aisle state/
   data-quality/activity/history/sync filtering, task CAS conflicts, claims,
   complete, @mentions and Brevo email (mocked). Latest deployed Worker
-  **`63e5883f-1cfe-4998-a6e0-ad6f1a131ee3`**, shell cache
-  `spoiled-rotten-shell-v26`; finished-task visibility added (task filter/button
+  **`c5ca11ea-13f2-4b4e-a6f2-aaffaf9929cb`**, shell cache
+  `spoiled-rotten-shell-v28`; finished-task visibility added (task filter/button
   **Finished tasks** / **All tasks**, UI status label `Finished`), task type
   `planogram_reset` now displays as **Aisle reset** in web/desktop forms and labels,
   and Inbox fixes: desktop shows unread only by default with a **Show read**

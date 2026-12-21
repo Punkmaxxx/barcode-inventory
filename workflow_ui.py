@@ -364,6 +364,8 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
         tk.Label(top, textvariable=self.status_var, fg="#666666").pack(side="left", padx=(12, 0))
         ttk.Button(top, text="Close", command=self.destroy).pack(side="right")
         ttk.Button(top, text="Refresh", command=self.refresh_all).pack(side="right", padx=(0, 6))
+        self.btn_price_batches = ttk.Button(top, text="Price batches…", command=self._open_price_batches, state="disabled")
+        self.btn_price_batches.pack(side="right", padx=(0, 6))
         ttk.Button(top, text="Log out", command=self._logout).pack(side="right", padx=(0, 6))
         ttk.Button(top, text="Switch user / Sign in", command=self._show_login).pack(side="right", padx=(0, 6))
 
@@ -553,6 +555,10 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
         self.btn_new_task.configure(state="normal" if self._can_manage_tasks() else "disabled")
         self.btn_edit_task.configure(state="normal" if self._can_manage_tasks() else "disabled")
         self.btn_delete_task.configure(state="normal" if self._can_manage_tasks() else "disabled")
+        try:
+            self.btn_price_batches.configure(state="normal" if role in ("admin", "manager") else "disabled")
+        except Exception:
+            pass
         # Show/hide Users tab for admins
         try:
             present = str(self._users_tab_frame) in [str(t) for t in self.notebook.tabs()]
@@ -567,6 +573,22 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
             self.on_identity(ident)
         if refresh:
             self.refresh_all()
+
+    def _open_price_batches(self):
+        user = (self.identity or {}).get("user") or {}
+        if str(user.get("role") or "readonly") not in ("admin", "manager"):
+            self._set_status("Price batches require a manager or admin account.")
+            return
+        try:
+            if getattr(self, "price_window", None) is not None and self.price_window.winfo_exists():
+                self.price_window.lift()
+                self.price_window.refresh_all()
+                return
+        except tk.TclError:
+            pass
+        import price_batches_ui
+        self.price_window = price_batches_ui.open_price_batches_window(
+            self, client=self.client, identity=self.identity, on_identity=self.on_identity)
 
     def _show_login(self):
         self.login_container.pack(fill="both", expand=True)

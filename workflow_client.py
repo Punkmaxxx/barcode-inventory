@@ -407,3 +407,23 @@ class WorkflowClient:
 
     def create_user(self, payload: dict):
         return self._request("/api/workflow/users", "POST", payload).get("user")
+
+    # -- price batches -----------------------------------------------------
+    def list_price_batches(self, status: str = ""):
+        params = {}
+        if status and status != "all":
+            params["status"] = status
+        path = "/api/price-batches" + (("?" + urllib.parse.urlencode(params)) if params else "")
+        return self._request(path)
+
+    def get_price_batch(self, batch_id: int):
+        return self._request(f"/api/price-batches/{int(batch_id)}")
+
+    def create_price_batch(self, payload: dict):
+        return self._request("/api/price-batches", "POST", payload).get("batch")
+
+    def update_price_batch(self, batch_id: int, payload: dict):
+        return self._request(f"/api/price-batches/{int(batch_id)}", "PATCH", payload).get("batch")
+
+    def price_batch_action(self, batch_id: int, action: str):
+        return self._request(f"/api/price-batches/{int(batch_id)}/{action}", "POST", {})
