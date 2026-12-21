@@ -427,3 +427,23 @@ class WorkflowClient:
 
     def price_batch_action(self, batch_id: int, action: str):
         return self._request(f"/api/price-batches/{int(batch_id)}/{action}", "POST", {})
+
+    # -- category parity / approval ---------------------------------------
+    def category_audit(self):
+        return self._request("/api/category-changes/audit")
+
+    def list_category_changes(self):
+        return self._request("/api/category-changes")
+
+    def preview_category_change(self, old_name: str, new_name: str):
+        return self._request("/api/category-changes/preview", "POST", {
+            "old_name": old_name, "new_name": new_name,
+        }).get("preview") or {}
+
+    def create_category_change(self, old_name: str, new_name: str, note: str = ""):
+        return self._request("/api/category-changes", "POST", {
+            "old_name": old_name, "new_name": new_name, "note": note,
+        }).get("request")
+
+    def category_change_action(self, request_id: int, action: str):
+        return self._request(f"/api/category-changes/{int(request_id)}/{action}", "POST", {})

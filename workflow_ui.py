@@ -366,6 +366,8 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
         ttk.Button(top, text="Refresh", command=self.refresh_all).pack(side="right", padx=(0, 6))
         self.btn_price_batches = ttk.Button(top, text="Price batches…", command=self._open_price_batches, state="disabled")
         self.btn_price_batches.pack(side="right", padx=(0, 6))
+        self.btn_categories = ttk.Button(top, text="Categories…", command=self._open_category_changes, state="disabled")
+        self.btn_categories.pack(side="right", padx=(0, 6))
         ttk.Button(top, text="Log out", command=self._logout).pack(side="right", padx=(0, 6))
         ttk.Button(top, text="Switch user / Sign in", command=self._show_login).pack(side="right", padx=(0, 6))
 
@@ -556,7 +558,9 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
         self.btn_edit_task.configure(state="normal" if self._can_manage_tasks() else "disabled")
         self.btn_delete_task.configure(state="normal" if self._can_manage_tasks() else "disabled")
         try:
-            self.btn_price_batches.configure(state="normal" if role in ("admin", "manager") else "disabled")
+            state_val = "normal" if role in ("admin", "manager") else "disabled"
+            self.btn_price_batches.configure(state=state_val)
+            self.btn_categories.configure(state=state_val)
         except Exception:
             pass
         # Show/hide Users tab for admins
@@ -589,6 +593,22 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
         import price_batches_ui
         self.price_window = price_batches_ui.open_price_batches_window(
             self, client=self.client, identity=self.identity, on_identity=self.on_identity)
+
+    def _open_category_changes(self):
+        user = (self.identity or {}).get("user") or {}
+        if str(user.get("role") or "readonly") not in ("admin", "manager"):
+            self._set_status("Category approval requires a manager or admin account.")
+            return
+        try:
+            if getattr(self, "category_window", None) is not None and self.category_window.winfo_exists():
+                self.category_window.lift()
+                self.category_window.load()
+                return
+        except tk.TclError:
+            pass
+        import category_changes_ui
+        self.category_window = category_changes_ui.open_category_changes_window(
+            self, client=self.client, identity=self.identity)
 
     def _show_login(self):
         self.login_container.pack(fill="both", expand=True)

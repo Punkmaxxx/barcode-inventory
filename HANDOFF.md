@@ -46,7 +46,11 @@
   401 unauth / 200 admin (0 batches), web modal/new-draft form rendered, desktop
   PriceBatchesWindow logged in read-only showing 0 batches (no production
   writes). Tests: web **76/76** (+3 price-batch suites), inventory **149/149**,
-  spoilage **39/39**, copos-bridge **48/48**, copos-sim **42/42**. Next roadmap
+  spoilage **39/39**, copos-bridge **48/48**, copos-sim **42/42**. Desktop category approval parity added same day: shared
+  `category_changes_ui.py` + WorkflowClient methods + WorkflowWindow
+  **Categories…** button (audit/preview/submit/admin approve-reject; production
+  read-only window verified; request #1 was already approved by Zack and applied
+  to 109 cloud products). Next roadmap
   under the no-CoPOS-integration-yet constraint: replenishment/par suggestions
   from inventory+spoilage with CoPOS sales/movement adapter stubs, then
   analytics; keep pricing/drafts in the clean translation contract.
