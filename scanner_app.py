@@ -37,6 +37,8 @@ from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
 
 import cloud_sync
+import workflow_client
+import workflow_ui
 import data_quality as dq
 from data_quality_ui import DataQualityDialog
 import tkinter.font as tkfont
@@ -1734,6 +1736,19 @@ class ScannerApp:
         else:
             self.label = display_label(slugify(label)) if label else \
                 display_label(DEFAULT_DATABASE_LABEL)
+        self.workflow_client = workflow_client.WorkflowClient(
+            repo_dir=Path(__file__).resolve().parent)
+        self.workflow_window = None
+        self._workflow_switching = False
+        try:
+            self.workflow_client._load_state()
+            self.workflow_identity = self.workflow_client.identity
+        except Exception:
+            self.workflow_identity = None
+        if self.workflow_identity:
+            allowed_wf = self._workflow_allowed_labels(self.registry.list_labels())
+            if allowed_wf and self.label not in allowed_wf:
+                self.label = allowed_wf[0]
         self._init_cloud_agent(db_path, sync_background)
         if db_path is not None:
             self.db = self.registry.open_path(db_path)
@@ -1785,6 +1800,7 @@ class ScannerApp:
             self.cloud_agent.start()
             self.root.after(250, self._poll_cloud_events)
         self._refresh_db_choices()
+        self._apply_workflow_permissions()
         self.refresh_list()
         self._log(f"Ready. Database '{self.label}': {self.db_path}")
         self._log("Scan with the barcode reader, or type/paste a UPC "
@@ -1831,6 +1847,14 @@ class ScannerApp:
                                     font=MAC["font"] + (10,),
                                     fg=MAC["tertiary"], bg=MAC["bg"])
         self.cloud_badge.pack(side="right", padx=(0, 12))
+
+        self.workflow_btn = tk.Button(header, text="Workflow…",
+                                      command=self._open_workflow_ui,
+                                      font=MAC["font"] + (11, "bold"),
+                                      bg=MAC["card"], fg=MAC["accent"],
+                                      relief="flat", borderwidth=0,
+                                      padx=10, pady=2, cursor="hand2")
+        self.workflow_btn.pack(side="right", padx=(0, 12))
 
         # ── Toolbar ──
         toolbar = tk.Frame(root, bg=MAC["bg"])
@@ -1985,6 +2009,7 @@ class ScannerApp:
                             relief="flat", borderwidth=0,
                             padx=14, pady=4, cursor="hand2")
         add_btn.pack(side="left")
+        self.scan_add_btn = add_btn
         add_btn.bind("<Enter>", lambda e: add_btn.configure(bg=MAC["accent_hover"]))
         add_btn.bind("<Leave>", lambda e: add_btn.configure(bg=MAC["accent"]))
 
@@ -2538,6 +2563,8 @@ class ScannerApp:
             self._on_tree_selection()
 
     def _move_selected_database(self) -> None:
+        if not self._workflow_write_ok("move products") or not self._workflow_perm("canEditProductMetadata"):
+            return
         if self._guard_all_databases("move products"):
             return
         codes = self._selected_codes()
@@ -3242,8 +3269,8 @@ class ScannerApp:
     def _collect_all_database_rows(self) -> list[dict]:
         """Load every active database's products into one combined read-only list."""
         rows: list[dict] = []
-        labels = list(self.registry.list_labels())
-        if self.label not in labels:
+        labels = self._workflow_allowed_labels(self.registry.list_labels())
+        if self.label not in labels and self._workflow_access_label(self.label) != "none":
             labels.append(self.label)
         cur_slug = self._current_slug()
         for label in labels:
@@ -3280,6 +3307,143 @@ class ScannerApp:
         return any(q in str(row.get(field) or "").lower() for field in (
             "upc", "title", "brand", "category", "gpc_category", "_db_label", "_db_slug",
         ))
+
+    # ------------------------------------------------------------------
+    # Multi-user workflow identity / per-aisle permissions
+    # ------------------------------------------------------------------
+    def _workflow_allowed_labels(self, labels):
+        ident = getattr(self, "workflow_identity", None)
+        if not ident:
+            return list(labels)
+        return [lbl for lbl in labels if workflow_client.access_for_label(ident, lbl) != "none"]
+
+    def _workflow_access_label(self, label=None) -> str:
+        ident = getattr(self, "workflow_identity", None)
+        if not ident:
+            return "manage"
+        return workflow_client.access_for_label(ident, label or getattr(self, "label", ""))
+
+    def _workflow_perm(self, key: str, default: bool = True) -> bool:
+        ident = getattr(self, "workflow_identity", None)
+        if not ident:
+            return default
+        perms = ident.get("permissions") or {}
+        if key in perms:
+            return bool(perms.get(key))
+        role = str((ident.get("user") or {}).get("role") or "readonly")
+        if key in ("canManageDatabases", "canAddCategory", "canSyncWrite", "canManageUsers"):
+            return role == "admin"
+        if key in ("canEditProductMetadata", "canDeleteInventory", "canRelookup"):
+            return role in ("admin", "manager")
+        if key in ("canWriteInventory", "canAmendInventory", "canAuditInventory", "canWriteSpoilage"):
+            return role in ("admin", "manager", "staff")
+        if key in ("canAuditCatalog", "canRead", "canExport"):
+            return True
+        return default
+
+    def _workflow_write_ok(self, action: str = "", label=None) -> bool:
+        access = self._workflow_access_label(label)
+        if access in ("write", "manage"):
+            return True
+        who = workflow_client.display_name_from_identity(getattr(self, "workflow_identity", None)) or "Workflow user"
+        where = label or getattr(self, "label", "")
+        if access == "none":
+            self._log(f"Workflow: {who} has no access to '{where}' — {action or 'this action'} blocked.")
+        else:
+            self._log(f"Workflow: {who} has read-only access to '{where}' — {action or 'this action'} blocked.")
+        return False
+
+    def _apply_workflow_permissions(self, switch: bool = True, update_choices: bool = True) -> None:
+        if getattr(self, "_workflow_switching", False):
+            return
+        ident = getattr(self, "workflow_identity", None)
+        labels = list(self.registry.list_labels())
+        allowed = self._workflow_allowed_labels(labels)
+        if switch and allowed and self.label not in allowed and not getattr(self, "_all_databases_mode", False):
+            self._workflow_switching = True
+            try:
+                self._switch_db(allowed[0])
+            finally:
+                self._workflow_switching = False
+        if update_choices:
+            self._refresh_db_choices()
+        access = self._workflow_access_label(self.label)
+        read_only = access in ("read", "none")
+        write_ok = not read_only
+        all_view = getattr(self, "_all_databases_mode", False)
+        state_scan = "disabled" if (all_view or read_only) else "normal"
+        if hasattr(self, "scan_entry"):
+            try:
+                self.scan_entry.configure(state=state_scan)
+                if hasattr(self, "scan_add_btn"):
+                    self.scan_add_btn.configure(state=state_scan)
+            except tk.TclError:
+                pass
+        def set_state(widget, enabled):
+            if widget is None:
+                return
+            try:
+                widget.configure(state="normal" if enabled else "disabled")
+            except tk.TclError:
+                pass
+        set_state(getattr(self, "new_db_btn", None), self._workflow_perm("canManageDatabases", True) and not all_view)
+        set_state(getattr(self, "edit_db_btn", None), self._workflow_perm("canManageDatabases", True) and not all_view)
+        set_state(getattr(self, "add_cat_btn", None), self._workflow_perm("canAddCategory", True) and not all_view)
+        set_state(getattr(self, "manage_cat_btn", None), self._workflow_perm("canAddCategory", True) and not all_view)
+        set_state(getattr(self, "sync_btn", None), self._workflow_perm("canSyncWrite", True) and not all_view)
+        set_state(getattr(self, "live_btn", None), write_ok and self._workflow_perm("canWriteInventory", True) and not all_view)
+        set_state(getattr(self, "audit_btn", None), self._workflow_perm("canAuditCatalog", True) and not all_view)
+        set_state(getattr(self, "inventory_audit_btn", None), write_ok and self._workflow_perm("canAuditInventory", True) and not all_view)
+        set_state(getattr(self, "anomalies_btn", None), not all_view)
+        set_state(getattr(self, "undo_btn", None), write_ok and self._workflow_perm("canWriteInventory", True) and not all_view)
+        set_state(getattr(self, "data_quality_btn", None), not all_view)
+        set_state(getattr(self, "bulk_cat_btn", None),
+                  write_ok and self._workflow_perm("canEditProductMetadata", True) and not all_view)
+        action_perms = [
+            ("canRelookup", True), ("canWriteInventory", True), ("canWriteInventory", True),
+            ("canDeleteInventory", True),
+        ]
+        for idx, btn in enumerate(getattr(self, "action_buttons", [])):
+            key, default = action_perms[idx] if idx < len(action_perms) else ("canWriteInventory", True)
+            set_state(btn, write_ok and self._workflow_perm(key, default) and not all_view)
+        if hasattr(self, "table_cat_combo"):
+            try:
+                self.table_cat_combo.configure(state="disabled" if (read_only or all_view) else "readonly")
+            except tk.TclError:
+                pass
+        if hasattr(self, "discontinued_check"):
+            try:
+                self.discontinued_check.configure(state="disabled" if (read_only or all_view) else "normal")
+            except tk.TclError:
+                pass
+        if ident:
+            user = ident.get("user") or {}
+            name = workflow_client.display_name_from_identity(ident) or workflow_client.username_from_identity(ident) or "User"
+            role = workflow_client.ROLE_LABELS.get(str(user.get("role") or "readonly"), str(user.get("role") or ""))
+            if hasattr(self, "cloud_badge"):
+                self.cloud_badge.configure(text=f"Workflow: {name} ({role})" + (" · offline identity" if not self.workflow_client.signed_in else "") + " · ")
+
+    def _open_workflow_ui(self) -> None:
+        try:
+            if self.workflow_window is not None and self.workflow_window.winfo_exists():
+                self.workflow_window.lift()
+                self.workflow_window.refresh_all()
+                return
+        except tk.TclError:
+            pass
+        self.workflow_window = workflow_ui.open_workflow_window(
+            self.root, client=self.workflow_client, on_identity=self._on_workflow_identity,
+            app_name="Barcode Inventory")
+
+    def _on_workflow_identity(self, identity) -> None:
+        self.workflow_identity = identity
+        self._apply_workflow_permissions(switch=True)
+        if getattr(self, "_all_databases_mode", False):
+            self._all_rows = self._collect_all_database_rows()
+            self._refresh_all_databases_list()
+        else:
+            self.refresh_list()
+        self._update_queue_status()
 
     def _refresh_all_databases_list(self, prefer_code: str | None = None) -> None:
         self._close_inline_category_editor()
@@ -3358,9 +3522,10 @@ class ScannerApp:
         self._log("Showing all databases (view only) — select a specific database to scan or edit.")
 
     def _refresh_db_choices(self) -> None:
-        labels = list(self.registry.list_labels())
-        if self.label not in labels:
-            labels.append(self.label)
+        all_labels = list(self.registry.list_labels())
+        labels = self._workflow_allowed_labels(all_labels)
+        if not labels and self._workflow_access_label(self.label) != "none":
+            labels = [self.label]
         self.db_combo.configure(values=[ALL_DATABASES_LABEL] + labels)
 
     def _update_window_title(self) -> None:
@@ -4287,6 +4452,7 @@ class ScannerApp:
         self.refresh_list()
         self._update_queue_status()
         self._log(f"Switched from '{old_label}' to '{self.label}': {self.db_path}")
+        self._apply_workflow_permissions(switch=False, update_choices=False)
         self.scan_entry.focus_set()
 
     def _on_db_select(self, event=None) -> None:
@@ -4294,6 +4460,10 @@ class ScannerApp:
         if selected == ALL_DATABASES_LABEL:
             self._show_all_databases()
         else:
+            if self._workflow_access_label(selected) == "none":
+                self._log(f"Workflow: no access to database '{selected}'.")
+                self.db_var.set(self.label)
+                return
             self._switch_db(selected)
 
     def _add_category_ui(self) -> None:
@@ -4573,6 +4743,8 @@ class ScannerApp:
     def process_scan(self, code: str) -> None:
         if self._guard_all_databases("scan products"):
             return
+        if not self._workflow_write_ok("scan products"):
+            return
         """Record one scanned/entered code (GUI thread)."""
         code = normalize_code(code)
         if not code:
@@ -4809,6 +4981,8 @@ class ScannerApp:
     def _adjust_qty(self, delta: int) -> None:
         if self._guard_all_databases("amend quantities"):
             return
+        if not self._workflow_write_ok("amend quantities") or not self._workflow_perm("canWriteInventory"):
+            return
         codes = self._selected_codes()
         if not codes:
             self._log("Select a product row first.")
@@ -4852,6 +5026,8 @@ class ScannerApp:
 
     def _delete_selected(self) -> None:
         if self._guard_all_databases("delete products"):
+            return
+        if not self._workflow_write_ok("delete products") or not self._workflow_perm("canDeleteInventory"):
             return
         codes = self._selected_codes()
         if not codes:
@@ -4931,6 +5107,8 @@ class ScannerApp:
     def _refresh_selected(self) -> None:
         if self._guard_all_databases("re-lookup products"):
             return
+        if not self._workflow_write_ok("re-lookup products") or not self._workflow_perm("canRelookup"):
+            return
         codes = self._selected_codes()
         if not codes:
             self._log("Select at least one product row first.")
@@ -5005,12 +5183,16 @@ class ScannerApp:
     def show_selected_details(self) -> None:
         if self._guard_all_databases("edit products"):
             return
+        if not self._workflow_write_ok("edit products"):
+            return
         code = self._selected_code()
         if code:
             self.show_details(code)
 
     def show_details(self, code: str) -> None:
         if self._guard_all_databases("edit products"):
+            return
+        if not self._workflow_write_ok("edit products"):
             return
         row = self.db.get(code)
         if not row:
@@ -5023,6 +5205,8 @@ class ScannerApp:
                       base_fields: dict | None = None) -> tuple[bool, object]:
         if self._guard_all_databases("edit products"):
             return False, "All databases is a read-only view — choose one database to edit products."
+        if not self._workflow_write_ok("edit products"):
+            return False, "Your workflow role only has read access to this aisle."
         """Persist edited fields from the details dialog: (ok, row|error)."""
         before = self.db.get(upc)
         if before is None:

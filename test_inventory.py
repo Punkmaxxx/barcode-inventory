@@ -3643,5 +3643,392 @@ class TestDataQualityGui(unittest.TestCase):
         self.assertIn("read-only", logs[-1].lower())
 
 
+class FakeWorkflowClient:
+    """In-memory stand-in for WorkflowClient used by desktop GUI tests."""
+    def __init__(self, identity=None):
+        self.identity = identity
+        self.signed_in = bool(identity)
+        self.offline = False
+        self.last_error = ""
+        self.base_url = "https://example.test"
+        self.calls = []
+        self._next = 100
+        self.inbox_data = {"unread_count": 1, "notifications": [
+            {"id": 1, "kind": "task_assigned", "title": "Task assigned: Count dairy", "body": "Please count",
+             "task_id": 10, "created_at": "2026-12-20T10:00:00.000Z", "actor_name": "Manager One",
+             "db_slug": "dairy", "upc": ""},
+        ], "activity": []}
+        self.tasks = [{
+            "id": 10, "title": "Count dairy", "description": "Shelf + back", "task_type": "counts",
+            "status": "open", "priority": "high", "assignee_user_id": 3, "assignee_username": "staff1",
+            "assignee_name": "Staff One", "db_slug": "dairy", "upc": "", "due_date": "2026-12-22",
+            "created_by_id": 2, "created_by": "mgr1", "created_by_name": "Manager One",
+            "claimed_at": "", "claimed_by": "", "completed_at": "", "completed_by": "",
+            "created_at": "2026-12-20T09:00:00.000Z", "updated_at": "2026-12-20T09:00:00.000Z", "rev": 1,
+        }]
+        self.notes = {10: [{"id": 5, "task_id": 10, "body": "Note @mgr1", "author_id": 3,
+                            "author_username": "staff1", "author_name": "Staff One",
+                            "mentions": [{"username": "mgr1"}], "created_at": "2026-12-20T09:30:00.000Z"}]}
+        self.users_data = {"users": [
+            {"id": 1, "username": "admin1", "display_name": "Admin One", "role": "admin", "active": True,
+             "email": "a@example.test", "notify_email": True, "aisles_restricted": False, "aisles": []},
+            {"id": 3, "username": "staff1", "display_name": "Staff One", "role": "staff", "active": True,
+             "email": "s@example.test", "notify_email": True, "aisles_restricted": True,
+             "aisles": [{"db_slug": "dairy", "access": "write"}]},
+        ], "databases": [{"slug": "dairy", "label": "Dairy"}, {"slug": "chips", "label": "Chips"}]}
+
+    def login(self, username, password):
+        self.calls.append(("login", username))
+        if password != "workflow123":
+            from workflow_client import WorkflowError
+            raise WorkflowError("Invalid username or password.", 401)
+        role = "admin" if username == "admin1" else "manager"
+        self.identity = {
+            "user": {"id": 1 if role == "admin" else 2, "username": username, "display_name": username,
+                     "role": role, "must_change_password": False},
+            "permissions": {"canManageTasks": True, "canManageUsers": role == "admin",
+                            "canWriteInventory": True, "canWriteSpoilage": True},
+            "aisles_restricted": role == "manager",
+            "aisles": [{"slug": "dairy", "label": "Dairy", "access": "write"}] if role == "manager" else [
+                {"slug": "dairy", "label": "Dairy", "access": "manage"},
+                {"slug": "chips", "label": "Chips", "access": "manage"}],
+        }
+        self.signed_in = True
+        return self.identity
+
+    def logout(self):
+        self.calls.append(("logout",))
+        self.identity = None
+        self.signed_in = False
+
+    def directory(self):
+        return [{"id": 1, "username": "admin1", "display_name": "Admin One", "role": "admin"},
+                {"id": 2, "username": "mgr1", "display_name": "Manager One", "role": "manager"},
+                {"id": 3, "username": "staff1", "display_name": "Staff One", "role": "staff"}]
+
+    def inbox(self, limit=100, unread_only=False):
+        return self.inbox_data
+
+    def mark_read(self, ids):
+        self.calls.append(("mark_read", list(ids)))
+        return {"ok": True}
+
+    def mark_all_read(self):
+        self.calls.append(("mark_all_read",))
+        self.inbox_data["unread_count"] = 0
+        return {"ok": True}
+
+    def activity(self, limit=100):
+        return [{"id": 1, "at": "2026-12-20T10:00:00.000Z", "actor": "Manager One", "action": "task-create",
+                 "db_slug": "dairy", "target": "10", "detail": "created task"}]
+
+    def list_tasks(self, status="active", task_type="", db_slug="", assignee="", include_done=False):
+        self.calls.append(("list_tasks", status, task_type, db_slug, assignee))
+        return {"tasks": [dict(t) for t in self.tasks]}
+
+    def get_task(self, task_id):
+        return next((dict(t) for t in self.tasks if t["id"] == int(task_id)), None)
+
+    def create_task(self, payload):
+        self._next += 1
+        t = {"id": self._next, "title": payload.get("title") or "", "description": payload.get("description") or "",
+             "task_type": payload.get("task_type") or "custom", "status": payload.get("status") or "open",
+             "priority": payload.get("priority") or "normal", "assignee_user_id": int(payload.get("assignee_user_id") or 0),
+             "assignee_username": "", "assignee_name": "", "db_slug": payload.get("db_slug") or "",
+             "upc": payload.get("upc") or "", "due_date": payload.get("due_date") or "", "created_by_id": 2,
+             "created_by": "mgr1", "created_by_name": "Manager One", "created_at": "2026-12-20T11:00:00.000Z",
+             "updated_at": "2026-12-20T11:00:00.000Z", "rev": 1, "completed_at": "", "completed_by": ""}
+        self.tasks.append(t)
+        self.calls.append(("create_task", t["title"]))
+        return t
+
+    def update_task(self, task_id, payload):
+        t = next((x for x in self.tasks if x["id"] == int(task_id)), None)
+        if t:
+            t.update({k: v for k, v in payload.items() if k != "base_rev"})
+            t["rev"] = int(t.get("rev") or 0) + 1
+            if payload.get("status") == "done":
+                t["completed_by"] = "Staff One"
+            self.calls.append(("update_task", task_id, payload))
+            return t
+        return None
+
+    def claim_task(self, task_id):
+        return self.update_task(task_id, {"action": "claim", "status": "in_progress"})
+
+    def unclaim_task(self, task_id):
+        return self.update_task(task_id, {"action": "unclaim", "status": "open"})
+
+    def delete_task(self, task_id):
+        self.tasks = [t for t in self.tasks if t["id"] != int(task_id)]
+        self.calls.append(("delete_task", task_id))
+        return {"ok": True}
+
+    def task_notes(self, task_id):
+        return list(self.notes.get(int(task_id), []))
+
+    def add_note(self, body, task_id=0, db_slug="", upc=""):
+        self._next += 1
+        n = {"id": self._next, "task_id": int(task_id), "body": body, "author_id": 2,
+             "author_username": "mgr1", "author_name": "Manager One", "mentions": [], "created_at": "2026-12-20T11:10:00.000Z"}
+        self.notes.setdefault(int(task_id), []).append(n)
+        self.calls.append(("add_note", body))
+        return {"note": n, "mentions": []}
+
+    def delete_note(self, note_id):
+        for lst in self.notes.values():
+            lst[:] = [n for n in lst if n["id"] != int(note_id)]
+        return {"ok": True}
+
+    def list_users(self):
+        return self.users_data
+
+    def update_user(self, user_id, payload):
+        u = next((x for x in self.users_data["users"] if x["id"] == int(user_id)), None)
+        if u:
+            u.update({k: v for k, v in payload.items() if k != "aisles"})
+            u["aisles"] = payload.get("aisles") or []
+            self.calls.append(("update_user", user_id, payload))
+        return u
+
+    def create_user(self, payload):
+        self._next += 1
+        u = {"id": self._next, "username": payload.get("username"), "display_name": payload.get("display_name") or "",
+             "role": payload.get("role") or "staff", "active": True, "email": payload.get("email") or "",
+             "notify_email": payload.get("notify_email", True), "aisles_restricted": bool(payload.get("aisles_restricted")),
+             "aisles": payload.get("aisles") or []}
+        self.users_data["users"].append(u)
+        return u
+
+
+def workflow_identity(role="manager", aisles=None, restricted=True):
+    perms = {
+        "canManageTasks": role in ("admin", "manager"),
+        "canManageUsers": role == "admin",
+        "canWriteInventory": role in ("admin", "manager", "staff"),
+        "canWriteSpoilage": role in ("admin", "manager", "staff"),
+        "canDeleteInventory": role in ("admin", "manager"),
+        "canDeleteSpoilage": role in ("admin", "manager"),
+        "canEditProductMetadata": role in ("admin", "manager"),
+        "canAddCategory": role == "admin",
+        "canManageDatabases": role == "admin",
+        "canSyncWrite": role == "admin",
+    }
+    return {
+        "user": {"id": 2, "username": f"{role}1", "display_name": f"{role.title()} One", "role": role},
+        "permissions": perms, "aisles_restricted": restricted,
+        "aisles": aisles if aisles is not None else [{"slug": "dairy", "label": "Dairy", "access": "write"}],
+    }
+
+
+class TestWorkflowClientRules(unittest.TestCase):
+    def test_access_for_label_and_slug_options(self):
+        import workflow_client as wf
+        ident = workflow_identity("staff", [{"slug": "dairy", "label": "Dairy", "access": "manage"},
+                                           {"slug": "chips", "label": "Chips", "access": "read"}], True)
+        self.assertEqual(wf.access_for_label(ident, "Dairy"), "write")
+        self.assertEqual(wf.access_for_label(ident, "Chips"), "read")
+        self.assertEqual(wf.access_for_label(ident, "Frozen"), "none")
+        self.assertEqual(wf.access_for_slug(ident, "dairy"), "write")
+        ro = workflow_identity("readonly", [{"slug": "dairy", "label": "Dairy", "access": "manage"}], True)
+        self.assertEqual(wf.access_for_slug(ro, "dairy"), "read")
+        admin = workflow_identity("admin", [], False)
+        self.assertEqual(wf.access_for_label(admin, "Anything"), "manage")
+        legacy = workflow_identity("staff", [], False)
+        self.assertEqual(wf.access_for_label(legacy, "Anything"), "write")
+        self.assertEqual(wf.load_workflow_base_url("/nonexistent").rstrip("/"), "https://spoiled-rotten.date")
+
+    def test_session_state_roundtrip_and_password_not_saved(self):
+        import workflow_client as wf
+        td = tempfile.mkdtemp()
+        try:
+            path = Path(td) / "workflow-session.json"
+            client = wf.WorkflowClient(base_url="https://example.test", state_path=path)
+            client.identity = workflow_identity("manager", [{"slug": "dairy", "label": "Dairy", "access": "write"}], True)
+            client.signed_in = True
+            client._save_state()
+            raw = path.read_text()
+            self.assertNotIn("workflow123", raw)
+            self.assertNotIn("password", raw.lower())
+            self.assertEqual(oct(path.stat().st_mode)[-3:], "600")
+            other = wf.WorkflowClient(base_url="https://example.test", state_path=path)
+            other._load_state()
+            self.assertEqual(wf.username_from_identity(other.identity), "manager1")
+            self.assertTrue(other.identity["aisles_restricted"])
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
+class TestWorkflowGui(unittest.TestCase):
+    def setUp(self):
+        import tkinter as tk
+        self.root = tk.Tk()
+
+    def tearDown(self):
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def test_login_flow_opens_tabs_inbox_tasks_notes_and_activity(self):
+        import workflow_ui
+        client = FakeWorkflowClient(identity=None)
+        seen = []
+        win = workflow_ui.WorkflowWindow(self.root, client=client, on_identity=seen.append, app_name="Test")
+        self.root.update()
+        self.assertEqual(str(win.main_container.winfo_manager()), "")
+        self.assertTrue(win.login_container.winfo_manager())
+        win.login_user_var.set("mgr1")
+        win.login_pass_var.set("workflow123")
+        # Find and invoke the Sign in button.
+        def buttons(w):
+            out = []
+            for child in w.winfo_children():
+                if child.winfo_class() in ("TButton", "Button"):
+                    out.append(child)
+                out.extend(buttons(child))
+            return out
+        sign_in = next(b for b in buttons(win.login_panel) if "Sign in" in str(b.cget("text")))
+        sign_in.invoke()
+        self.root.update()
+        self.assertTrue(win.main_container.winfo_manager())
+        self.assertEqual(seen[-1]["user"]["username"], "mgr1")
+        self.assertIn("mgr1", win.user_var.get())
+        self.assertEqual(len(win.tasks_tree.get_children()), 1)
+        self.assertEqual(len(win.inbox_tree.get_children()), 1)
+        self.assertEqual(len(win.activity_tree.get_children()), 1)
+        # Users tab hidden for manager.
+        self.assertNotIn(str(win._users_tab_frame), [str(t) for t in win.notebook.tabs()])
+        # Select task, load notes, post a note.
+        win.tasks_tree.selection_set("10")
+        win._on_task_select()
+        self.root.update()
+        self.assertEqual(len(win.notes_tree.get_children()), 1)
+        self.assertIn("Shelf + back", win.task_detail_var.get())
+        win.note_text.insert("1.0", "Checking now @admin1")
+        win._post_note()
+        self.root.update()
+        self.assertTrue(any(c[0] == "add_note" and "Checking now" in c[1] for c in client.calls))
+        self.assertEqual(len(win.notes_tree.get_children()), 2)
+        # Inbox mark all read + open inbox task switches to Tasks.
+        win._mark_all_read()
+        self.assertEqual(client.inbox_data["unread_count"], 0)
+        win.inbox_tree.selection_set("n1")
+        win._open_inbox_task()
+        self.root.update()
+        self.assertTrue(win.current_task and win.current_task["id"] == 10)
+        # Status update through the task detail combo.
+        win.task_detail_status_combo.set("Done")
+        win._apply_task_status()
+        self.assertIn("Task status set to Done.", win.status_var.get())
+        win.destroy()
+
+    def test_new_task_editor_and_admin_users_editor(self):
+        import workflow_ui
+        client = FakeWorkflowClient(identity=workflow_identity("admin", [
+            {"slug": "dairy", "label": "Dairy", "access": "manage"},
+            {"slug": "chips", "label": "Chips", "access": "manage"}], False))
+        win = workflow_ui.WorkflowWindow(self.root, client=client, app_name="Test")
+        self.root.update()
+        self.assertIn(str(win._users_tab_frame), [str(t) for t in win.notebook.tabs()])
+        self.assertEqual(len(win.users_tree.get_children()), 2)
+        # Task editor creates a task.
+        editor = workflow_ui.TaskEditor(win, client, client.directory(), win.identity["aisles"], on_done=lambda _t: win.refresh_all())
+        self.root.update()
+        editor.vars["title"].insert(0, "New task from desktop")
+        editor.vars["task_type"].set("Receiving")
+        editor.vars["priority"].set("Urgent")
+        editor.save()
+        self.root.update()
+        self.assertTrue(any(c[0] == "create_task" and c[1] == "New task from desktop" for c in client.calls))
+        # User editor updates role/email and per-aisle assignments.
+        staff = next(u for u in client.users_data["users"] if u["username"] == "staff1")
+        ue = workflow_ui.UserEditor(win, client, client.users_data["databases"], user=staff, on_done=lambda _u: win.load_users())
+        self.root.update()
+        ue.vars["email"].delete(0, "end")
+        ue.vars["email"].insert(0, "changed@example.test")
+        ue.assign_tree.selection_set("dairy")
+        ue.access_var.set("read")
+        ue._apply_access()
+        ue.restricted_var.set(True)
+        ue.save()
+        self.root.update()
+        call = next(c for c in client.calls if c[0] == "update_user" and c[1] == 3)
+        self.assertEqual(call[2]["email"], "changed@example.test")
+        self.assertEqual(call[2]["aisles"], [{"db_slug": "dairy", "access": "read"}])
+        win.destroy()
+
+
+class TestScannerWorkflowPermissions(unittest.TestCase):
+    def setUp(self):
+        import tkinter as tk
+        self.td = tempfile.mkdtemp()
+        self.registry = DatabaseRegistry(base_dir=Path(self.td) / "databases")
+        for label, upc, title in [("Dairy", "012000161001", "Milk"), ("Chips", "036000291452", "Chips"),
+                                  ("Frozen", "400123456003", "Peas")]:
+            d = self.registry.open(label)
+            try:
+                d.record_scan(upc, {"lookup_status": "found", "title": title}, ["seed"], 2)
+            finally:
+                d.close()
+        self.root = tk.Tk()
+        self.app = ScannerApp(self.root, registry=self.registry, label="Dairy")
+        self.root.update()
+
+    def tearDown(self):
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+        shutil.rmtree(self.td, ignore_errors=True)
+
+    def test_restricted_identity_filters_database_choices_and_blocks_read_aisle_edits(self):
+        self.app.workflow_identity = workflow_identity("staff", [
+            {"slug": "dairy", "label": "Dairy", "access": "write"},
+            {"slug": "chips", "label": "Chips", "access": "read"},
+        ], True)
+        self.app._apply_workflow_permissions()
+        self.root.update()
+        choices = list(self.app.db_combo.cget("values"))
+        self.assertIn("All databases", choices)
+        self.assertIn("Dairy", choices)
+        self.assertIn("Chips", choices)
+        self.assertNotIn("Frozen", choices)
+        logs = []
+        self.app._log = logs.append
+        # Switch to read-only Chips: scanning/editing is blocked and controls disabled.
+        self.app._switch_db("Chips")
+        self.root.update()
+        self.assertEqual(self.app._workflow_access_label("Chips"), "read")
+        self.assertEqual(str(self.app.scan_entry.cget("state")), "disabled")
+        self.app.process_scan("036000291452")
+        self.assertTrue(any("read-only access" in m for m in logs))
+        self.app.requested_code_edit = True
+        self.assertFalse(self.app._workflow_write_ok("scan products"))
+        # All databases view only includes accessible aisles.
+        self.app._switch_db("Dairy")
+        self.app._all_databases_mode = True
+        rows = self.app._collect_all_database_rows()
+        self.assertEqual({r["_db_label"] for r in rows}, {"Dairy", "Chips"})
+        # Readonly role has no write access anywhere and hides write buttons.
+        self.app._all_databases_mode = False
+        self.app.workflow_identity = workflow_identity("readonly", [
+            {"slug": "dairy", "label": "Dairy", "access": "manage"}], True)
+        self.app._apply_workflow_permissions()
+        self.root.update()
+        self.assertFalse(self.app._workflow_write_ok("edit"))
+        self.assertFalse(self.app.process_scan("012000161001"))
+        self.assertTrue(self.app._workflow_perm("canAuditCatalog"))
+
+    def test_workflow_button_fits_header_and_opens_dialog(self):
+        self.assertTrue(hasattr(self.app, "workflow_btn"))
+        self.app.workflow_window = None
+        self.app._open_workflow_ui()
+        self.root.update()
+        self.assertIsNotNone(self.app.workflow_window)
+        self.assertTrue(self.app.workflow_window.winfo_exists())
+        self.app.workflow_window.destroy()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

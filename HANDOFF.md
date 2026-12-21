@@ -21,6 +21,33 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
+- **Multi-user workflow layer (2026-12-20)** — shared web + desktop
+  workflow layer landed. D1 migration `0013_workflow.sql` adds `users.email`,
+  `users.aisles_restricted`, `users.notify_email` and tables `user_aisles`,
+  `workflow_tasks`, `workflow_notes`, `workflow_notifications` (applied to
+  production `spoilage-tracker-db` after a pre-migration 20 MB export; all 13
+  migration rows recorded in `d1_migrations`). Roles: **admin / manager /
+  staff / readonly**; per-aisle levels none/read/write/manage with admin
+  all-aisles and unrestricted legacy defaults. Desktop adds `workflow_client.py`
+  (stdlib HTTP client, named-user sign-in cookies cached in git-ignored
+  `workflow-session.json` mode 0600, never passwords; offline fallback
+  identity) and `workflow_ui.py` (`WorkflowWindow` with Inbox, Tasks + notes/
+  @mentions, Activity, admin Users/aisle editor; **Workflow…** header button).
+  Barcode Inventory filters local DB choices around the signed-in/identity
+  aisles, hides All Databases rows from hidden aisles, disables/blocks scans,
+  edits, deletes, moves, relookups and undo on read-only/unassigned aisles,
+  and enforces role tool permissions (DB/category/sync admin only). CLI/server
+  permissions remain authoritative; local changes without a cached identity
+  stay unrestricted/offline first. Web/HTTP endpoints verified locally:
+  `/api/workflow/users|directory|tasks|notes|inbox`, per-aisle state/
+  data-quality/activity/history/sync filtering, task CAS conflicts, claims,
+  complete, @mentions and Brevo email (mocked). Latest deployed Worker
+  **`c6899e4c-f6cf-4cb8-a575-04574f1b5d1d`**, shell cache
+  `spoiled-rotten-shell-v23`; production read-only checks passed
+  (admin session shows all 18 aisles/6 users, empty inbox/tasks; workflow UI
+  tabs/header/Users modal opened). Tests: **inventory 149/149**, **web 73/73**
+  (incl. in-memory D1 workflow suite), **spoilage 39/39**, **copos-bridge
+  48/48**, **copos-sim 42/42**.
 - **Data quality tools + clean CoPOS adapter contract quick wins (2026-12-20)** —
   new `data_quality.py` (pure report/preview core: duplicate UPCs across
   aisles, missing vendor/cost/category, GS1 check-digit/length validation,
@@ -64,7 +91,7 @@
   authenticated production All databases view over 4,188 products. Older
   entries below are historical snapshots — where they say last 4 / Move to:
   category, the current behavior is last 10 + multi-select / Move to database.
-- `python3 -m unittest test_inventory`: **143/143 tests pass** (and clean under
+- `python3 -m unittest test_inventory`: **149/149 tests pass** (and clean under
   `-W error::ResourceWarning` since 2026-12-18, after closing unclosed
   `HTTPError` response bodies in the provider 404 paths, `lookup_chain`'s
   exception handler, and `cloud_sync.py` HTTP errors).
