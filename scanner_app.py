@@ -297,6 +297,36 @@ class DetailPopover(tk.Toplevel):
         def clear_status(event=None):
             self.status_label.configure(text="")
 
+        def paste_with_selection(widget, event=None):
+            """Paste replacing selected text (Tk's default inserts at cursor)."""
+            try:
+                clip = widget.clipboard_get()
+            except tk.TclError:
+                return "break"
+            if isinstance(widget, tk.Text):
+                try:
+                    if widget.tag_ranges("sel"):
+                        widget.delete("sel.first", "sel.last")
+                except tk.TclError:
+                    pass
+                widget.insert("insert", clip)
+            else:
+                try:
+                    if widget.selection_present():
+                        widget.delete("sel.first", "sel.last")
+                except tk.TclError:
+                    pass
+                widget.insert("insert", clip)
+            clear_status()
+            return "break"
+
+        def bind_replace_paste(widget):
+            for seq in ("<<Paste>>", "<Control-v>", "<Control-V>", "<Shift-Insert>"):
+                try:
+                    widget.bind(seq, lambda e, w=widget: paste_with_selection(w, e))
+                except tk.TclError:
+                    pass
+
         def make_entry(parent_frame, key, initial):
             var = tk.StringVar(value=initial)
             entry = tk.Entry(parent_frame, textvariable=var,
@@ -305,6 +335,7 @@ class DetailPopover(tk.Toplevel):
                              relief="solid", borderwidth=1,
                              insertbackground=MAC["text"])
             entry.bind("<Key>", clear_status)
+            bind_replace_paste(entry)
             self.vars[key] = var
             return entry
 
@@ -327,6 +358,7 @@ class DetailPopover(tk.Toplevel):
                              insertbackground=MAC["text"], padx=6, pady=4)
             widget.insert("1.0", initial)
             widget.bind("<Key>", clear_status)
+            bind_replace_paste(widget)
             self.text_widgets[key] = widget
             return widget
 

@@ -4062,6 +4062,44 @@ class TestWorkflowGui(unittest.TestCase):
         win.destroy()
 
 
+class TestWorkflowWindowSessionRestore(unittest.TestCase):
+    def setUp(self):
+        import tkinter as tk
+        self.root = tk.Tk()
+
+    def tearDown(self):
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def test_cached_session_refreshes_signed_in_and_avoids_signin_required_banner(self):
+        import workflow_ui
+        ident = workflow_identity("admin", [], False)
+        class CachedClient(FakeWorkflowClient):
+            def __init__(self):
+                super().__init__(identity=ident)
+                self.signed_in = False
+                self.restored = False
+            def restore(self):
+                self.restored = True
+                self.signed_in = True
+                self.last_error = ""
+                return self.identity
+        client = CachedClient()
+        seen = []
+        win = workflow_ui.WorkflowWindow(self.root, client=client, on_identity=seen.append, app_name="Test")
+        self.root.update()
+        self.assertTrue(client.restored)
+        self.assertTrue(client.signed_in)
+        self.assertTrue(win.main_container.winfo_manager())
+        self.assertFalse(win.login_container.winfo_manager())
+        self.assertNotIn("sign in required", win.user_var.get())
+        self.assertEqual(win.status_var.get(), "Connected")
+        self.assertEqual(seen[-1]["user"]["username"], "admin1")
+        win.destroy()
+
+
 class TestScannerWorkflowPermissions(unittest.TestCase):
     def setUp(self):
         import tkinter as tk
@@ -4132,6 +4170,72 @@ class TestScannerWorkflowPermissions(unittest.TestCase):
         self.assertTrue(self.app.workflow_window.winfo_exists())
         self.app.workflow_window.destroy()
 
+
+
+class TestDetailPopoverPaste(unittest.TestCase):
+    def setUp(self):
+        import tkinter as tk
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.row = {"upc": "729943853626", "title": "HELLO WORLD",
+                    "brand": "", "vendor": "", "category": "", "size": "",
+                    "gpc_category": "", "image_url": "", "srp": None, "cost": None,
+                    "shelf_stock": 0, "back_stock": 0, "quantity_on_hand": 0,
+                    "description": "hello world", "allergens": "", "ingredients": "",
+                    "nutriments": "{}", "discontinued": 0, "manually_populated": 0,
+                    "lookup_status": "found", "lookup_sources": "",
+                    "created_at": "", "updated_at": ""}
+        self.dlg = DetailPopover(self.root, self.row, on_save=lambda *a, **k: (True, self.row))
+        self.root.update()
+
+    def tearDown(self):
+        try:
+            self.dlg.destroy()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _entry_for(self, key):
+        import tkinter as tk
+        target = str(self.dlg.vars[key])
+        def walk(w):
+            for child in w.winfo_children():
+                if isinstance(child, tk.Entry) and str(child.cget("textvariable")) == target:
+                    return child
+                found = walk(child)
+                if found is not None:
+                    return found
+            return None
+        return walk(self.dlg)
+
+    def test_paste_replaces_selected_entry_and_text(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append("PASTED")
+        self.root.update()
+        entry = self._entry_for("title")
+        self.assertIsNotNone(entry)
+        entry.select_range(2, 7)
+        entry.icursor(7)
+        entry.event_generate("<<Paste>>")
+        self.root.update()
+        self.assertEqual(self.dlg.vars["title"].get(), "HEPASTEDORLD")
+        # Paste with no selection still inserts at the cursor.
+        entry.selection_clear()
+        entry.icursor("end")
+        entry.event_generate("<<Paste>>")
+        self.root.update()
+        self.assertEqual(self.dlg.vars["title"].get(), "HEPASTEDORLD" + "PASTED")
+        # Multi-line Text widgets also replace the selected range.
+        desc = self.dlg.text_widgets["description"]
+        self.assertEqual(desc.get("1.0", "end-1c"), "hello world")
+        desc.tag_add("sel", "1.3", "1.8")
+        desc.mark_set("insert", "1.8")
+        desc.event_generate("<<Paste>>")
+        self.root.update()
+        self.assertEqual(desc.get("1.0", "end-1c"), "helPASTEDrld")
 
 
 class TestManualPopulatedGui(unittest.TestCase):
