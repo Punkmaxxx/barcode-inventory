@@ -21,7 +21,7 @@ TYPE_LABELS = {
     "counts": "Counts", "markdowns": "Markdowns", "planogram_reset": "Planogram reset",
     "receiving": "Receiving", "custom": "Custom",
 }
-STATUS_LABELS = {"open": "Open", "in_progress": "In progress", "blocked": "Blocked", "done": "Done"}
+STATUS_LABELS = {"open": "Open", "in_progress": "In progress", "blocked": "Blocked", "done": "Finished"}
 PRIORITY_LABELS = {"low": "Low", "normal": "Normal", "high": "High", "urgent": "Urgent"}
 KIND_LABELS = {
     "task_assigned": "Assignment", "task_updated": "Task update", "task_comment": "Task note",
@@ -407,9 +407,9 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
         bar = tk.Frame(tab)
         bar.pack(fill="x", pady=(0, 6))
         tk.Label(bar, text="Status:").pack(side="left")
-        self.task_status_var = tk.StringVar(value="Active (not done)")
-        self.task_status_combo = ttk.Combobox(bar, textvariable=self.task_status_var, state="readonly", width=18,
-                                              values=["Active (not done)", "Open", "In progress", "Blocked", "Done", "All"])
+        self.task_status_var = tk.StringVar(value="Active tasks (not finished)")
+        self.task_status_combo = ttk.Combobox(bar, textvariable=self.task_status_var, state="readonly", width=24,
+                                              values=["Active tasks (not finished)", "Open", "In progress", "Blocked", "Finished tasks", "All tasks"])
         self.task_status_combo.pack(side="left", padx=(4, 8))
         tk.Label(bar, text="Type:").pack(side="left")
         self.task_type_var = tk.StringVar(value="All types")
@@ -417,6 +417,8 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
                                             values=["All types"] + [TYPE_LABELS[t] for t in TASK_TYPES])
         self.task_type_combo.pack(side="left", padx=(4, 8))
         ttk.Button(bar, text="Refresh", command=self.load_tasks).pack(side="left")
+        self.btn_finished_tasks = ttk.Button(bar, text="Finished tasks", command=self._toggle_finished_tasks)
+        self.btn_finished_tasks.pack(side="left", padx=(6, 0))
         self.btn_new_task = ttk.Button(bar, text="New task…", command=self._new_task)
         self.btn_new_task.pack(side="left", padx=(6, 0))
         self.btn_edit_task = ttk.Button(bar, text="Edit…", command=self._edit_task)
@@ -640,8 +642,8 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
         if not self.identity:
             return
         status_map = {
-            "Active (not done)": "active", "Open": "open", "In progress": "in_progress",
-            "Blocked": "blocked", "Done": "done", "All": "all",
+            "Active tasks (not finished)": "active", "Open": "open", "In progress": "in_progress",
+            "Blocked": "blocked", "Finished tasks": "done", "All tasks": "all",
         }
         status = status_map.get(self.task_status_var.get(), "active")
         type_label = self.task_type_var.get()
@@ -764,6 +766,13 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
         sel = self.tasks_tree.selection()
         return int(sel[0]) if sel else None
 
+    def _toggle_finished_tasks(self):
+        if self.task_status_var.get() == "Finished tasks":
+            self.task_status_var.set("Active tasks (not finished)")
+        else:
+            self.task_status_var.set("Finished tasks")
+        self.load_tasks()
+
     def _on_task_select(self):
         tid = self._selected_task_id()
         if tid:
@@ -863,7 +872,8 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
         try:
             task = self.client.update_task(int(self.current_task["id"]), {"status": key, "base_rev": int(self.current_task.get("rev") or 0)})
             self.current_task = task
-            self._set_status(f"Task status set to {STATUS_LABELS.get(key, key)}.")
+            self._set_status("Task marked finished — use Finished tasks to view completed work."
+                             if key == "done" else f"Task status set to {STATUS_LABELS.get(key, key)}.")
             self.load_tasks()
             self._load_task_detail(int(task["id"]))
         except WorkflowError as exc:

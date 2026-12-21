@@ -3917,10 +3917,16 @@ class TestWorkflowGui(unittest.TestCase):
         win._open_inbox_task()
         self.root.update()
         self.assertTrue(win.current_task and win.current_task["id"] == 10)
-        # Status update through the task detail combo.
-        win.task_detail_status_combo.set("Done")
+        # Status update through the task detail combo -> Finished tasks remain viewable.
+        win.task_detail_status_combo.set("Finished")
         win._apply_task_status()
-        self.assertIn("Task status set to Done.", win.status_var.get())
+        self.assertIn("Finished tasks", win.status_var.get())
+        self.assertIn("Finished tasks", win.task_status_combo.cget("values"))
+        win.task_status_var.set("Finished tasks")
+        win.load_tasks()
+        self.assertEqual(len(win.tasks_tree.get_children()), 1)
+        win._toggle_finished_tasks()
+        self.assertEqual(win.task_status_var.get(), "Active tasks (not finished)")
         win.destroy()
 
     def test_new_task_editor_and_admin_users_editor(self):

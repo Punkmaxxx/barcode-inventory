@@ -42,10 +42,12 @@
   `/api/workflow/users|directory|tasks|notes|inbox`, per-aisle state/
   data-quality/activity/history/sync filtering, task CAS conflicts, claims,
   complete, @mentions and Brevo email (mocked). Latest deployed Worker
-  **`c6899e4c-f6cf-4cb8-a575-04574f1b5d1d`**, shell cache
-  `spoiled-rotten-shell-v23`; production read-only checks passed
-  (admin session shows all 18 aisles/6 users, empty inbox/tasks; workflow UI
-  tabs/header/Users modal opened). Tests: **inventory 149/149**, **web 73/73**
+  **`bd5dbf90-bdd3-4f4f-9c71-92d3c36ad478`**, shell cache
+  `spoiled-rotten-shell-v24`; finished-task visibility added (task filter/button
+  **Finished tasks** / **All tasks**, UI status label `Finished`; production
+  read-only check confirmed a completed task appears under Finished tasks with
+  its `completed by` metadata; earlier admin session showed all 18 aisles/6
+  users). Tests: **inventory 149/149**, **web 73/73**
   (incl. in-memory D1 workflow suite), **spoilage 39/39**, **copos-bridge
   48/48**, **copos-sim 42/42**.
 - **Data quality tools + clean CoPOS adapter contract quick wins (2026-12-20)** —
