@@ -278,11 +278,10 @@ class PriceBatchesWindow(tk.Toplevel):
                 if role != "admin" and access not in ("write", "manage"):
                     continue
                 labels.append(f"{a.get('label') or a.get('slug')} [{a.get('slug')}]")
-            self.aisle_combo.configure(values=labels)
-            if labels and not self.aisle_var.get():
-                self.aisle_var.set(labels[0])
-            elif self.aisle_var.get() not in labels and labels:
-                self.aisle_var.set(labels[0])
+            combo_labels = ["Auto-detect aisle (by UPC)"] + labels
+            self.aisle_combo.configure(values=combo_labels)
+            if self.aisle_var.get() not in combo_labels:
+                self.aisle_var.set("Auto-detect aisle (by UPC)")
         self._set_status("Connected")
 
     def _selected_line_id(self):
@@ -327,7 +326,9 @@ class PriceBatchesWindow(tk.Toplevel):
         if not self.detail or not self._draft():
             return
         label = self.aisle_var.get().strip()
-        slug = label.split("[", 1)[1].rstrip("]") if "[" in label and "]" in label else label
+        slug = ""
+        if label and not label.startswith("Auto-detect"):
+            slug = label.split("[", 1)[1].rstrip("]") if "[" in label and "]" in label else label
         try:
             new_srp = _parse_price(self.srp_entry.get())
             new_cost = _parse_price(self.cost_entry.get())

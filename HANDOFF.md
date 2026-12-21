@@ -41,12 +41,12 @@
   methods + **Price batches…** button in WorkflowWindow; web shared
   `public/price-batches.js` + `.css` loaded on `/inventory/` and `/spoilage/`
   with header **Price batches** button (admin/manager only). Latest deployed
-  Worker **`b576fc1f-10cf-43a5-86ac-75ead3da08a5`**, shell cache
-  `spoiled-rotten-shell-v29`; live read-only checks: `/api/price-batches`
+  Worker **`001f0f0d-78a8-4204-b788-c9881eb452ab`**, shell cache
+  `spoiled-rotten-shell-v31`; live read-only checks: `/api/price-batches`
   401 unauth / 200 admin (0 batches), web modal/new-draft form rendered, desktop
   PriceBatchesWindow logged in read-only showing 0 batches (no production
   writes). Tests: web **76/76** (+3 price-batch suites), inventory **149/149**,
-  spoilage **39/39**, copos-bridge **48/48**, copos-sim **42/42**. Desktop category approval parity added same day: shared
+  spoilage **39/39**, copos-bridge **48/48**, copos-sim **42/42**. UI fixes same day: price batch add-line auto-detect aisle (blank/auto db_slug) + helpful wrong-aisle error + preserved form inputs on web/desktop; Production UPC 812813025510 confirmed in dairy (Fruity Punch, cost 2.97). Desktop category approval parity added same day: shared
   `category_changes_ui.py` + WorkflowClient methods + WorkflowWindow
   **Categories…** button (audit/preview/submit/admin approve-reject; production
   read-only window verified; request #1 was already approved by Zack and applied
@@ -75,8 +75,8 @@
   `/api/workflow/users|directory|tasks|notes|inbox`, per-aisle state/
   data-quality/activity/history/sync filtering, task CAS conflicts, claims,
   complete, @mentions and Brevo email (mocked). Latest deployed Worker
-  **`b576fc1f-10cf-43a5-86ac-75ead3da08a5`**, shell cache
-  `spoiled-rotten-shell-v29`; finished-task visibility added (task filter/button
+  **`001f0f0d-78a8-4204-b788-c9881eb452ab`**, shell cache
+  `spoiled-rotten-shell-v31`; finished-task visibility added (task filter/button
   **Finished tasks** / **All tasks**, UI status label `Finished`), task type
   `planogram_reset` now displays as **Aisle reset** in web/desktop forms and labels,
   and Inbox fixes: desktop shows unread only by default with a **Show read**
