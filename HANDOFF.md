@@ -42,9 +42,10 @@
   `/api/workflow/users|directory|tasks|notes|inbox`, per-aisle state/
   data-quality/activity/history/sync filtering, task CAS conflicts, claims,
   complete, @mentions and Brevo email (mocked). Latest deployed Worker
-  **`bd5dbf90-bdd3-4f4f-9c71-92d3c36ad478`**, shell cache
-  `spoiled-rotten-shell-v24`; finished-task visibility added (task filter/button
-  **Finished tasks** / **All tasks**, UI status label `Finished`; production
+  **`59ed5381-54b5-4239-980d-ae588ae8f13b`**, shell cache
+  `spoiled-rotten-shell-v25`; finished-task visibility added (task filter/button
+  **Finished tasks** / **All tasks**, UI status label `Finished`), and task type
+  `planogram_reset` now displays as **Aisle reset** in web/desktop forms and labels; production
   read-only check confirmed a completed task appears under Finished tasks with
   its `completed by` metadata; earlier admin session showed all 18 aisles/6
   users). Tests: **inventory 149/149**, **web 73/73**

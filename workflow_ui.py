@@ -18,7 +18,7 @@ from workflow_client import (
 )
 
 TYPE_LABELS = {
-    "counts": "Counts", "markdowns": "Markdowns", "planogram_reset": "Planogram reset",
+    "counts": "Counts", "markdowns": "Markdowns", "planogram_reset": "Aisle reset",
     "receiving": "Receiving", "custom": "Custom",
 }
 STATUS_LABELS = {"open": "Open", "in_progress": "In progress", "blocked": "Blocked", "done": "Finished"}
