@@ -15,7 +15,23 @@
 | **Owner** | Punkmaxxx |
 | **Entry points** | `scanner_app.py` (GUI), `barcode_scanner.py` (CLI) |
 
-## Current state (handoff snapshot)
+## Current snapshot (2026-12-21 — authoritative)
+
+- Working tree clean and synced with GitHub `main`; `README.md`, `HANDOFF.md`, and sibling repo docs (`spoilage-tracker`, `spoilage-tracker-data`, `copos-bridge`, `copos-sim`) audited together.
+- **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage app, and shared D1 database — is meant for multiple employees at once. Every change must be safe for concurrent writes and timely refresh.
+- **Production deployment:** Worker **`8a5108a0-e34f-463b-ab4e-eaae9bdc8bf8`**, shell cache **`spoiled-rotten-shell-v41`**; D1 `spoilage-tracker-db` migrations `0001`–`0015` applied (15 rows in `d1_migrations`, latest `0015_category_changes.sql`); separate CoPOS D1 `copos-tracker-db` holds 18,511 items.
+- **Production D1 state (read-only 2026-12-21):** 18 databases (17 with active products), **4,191 active inventory products**; data-quality summary **84 duplicate groups (168 rows)**, missing **vendor 398 / cost 218 / category 812**, **3 invalid GS1** codes; 6 user accounts. Current schema uses vendor/srp/cost/shelf_stock/back_stock/discontinued (legacy fields removed by `0008_product_fields.sql`).
+- **Tests (all green 2026-12-21):** `test_inventory` **149/149** (Xvfb); web `npm test` **82/82**; desktop `test_spoilage` **39/39**; `copos-bridge` **49/49** (+ integration 1); `copos-sim` **42/42**; all `public/**/*.js` and `public/sw.js` pass `node --check`. Shared desktop modules (`workflow_client.py`, `workflow_ui.py`, `price_batches_ui.py`, `category_changes_ui.py`) are byte-identical between this repo and `spoilage-tracker`.
+- **Latest local/desktop + web parity changes:**
+  - **Price batches** (0014): draft → manager/admin approval → scheduled effective date auto-apply (cron + lazy GET) or manual apply → rollback with previous snapshots/conflict skip; web and desktop shared UI/client; add-line **Auto-detect aisle (by UPC)** default on web + desktop first option, failed entries preserved, wrong-aisle errors name actual aisle (production UPC `812813025510` = Fruity Punch in dairy, cost 2.97).
+  - **Category parity/approval** (web + desktop): header/web **Categories** modal and desktop Workflow… → **Categories…** (`category_changes_ui.py`), migration `0015_category_changes.sql`; request #1 `Bakery & Bread → Bread` approved by Zack and applied to 109 cloud products; responsive web audit layout with preserved form state and normalized/1-letter similar-name warnings.
+  - **Multi-user workflow** (web + desktop shared client/UI): roles admin/manager/staff/readonly, per-aisle none/read/write/manage, **Finished tasks** filter/button + All tasks, `planogram_reset` labeled **Aisle reset**, Inbox unread default with Show read, mark-read route and finished/deleted-task auto-clear.
+  - **Inventory web table:** sortable **SRP, Cost, Vendor** (Vendor after Cost), fixed compact widths — Status 84, UPC 118, Product flex, Brand 100, Category 138, **Size 92**, SRP 52, Cost 52, Vendor 76, Qty 44, Last scanned 104, Database 90; page max-width 1600; no horizontal overflow at 1280/1440; mobile cards hidden cells 2/9/11/12 with stock cell 10.
+  - **CoPOS Bridge:** scope checkboxes drive the target dropdown (single target target-only; **Write selected databases** multi-writes matched rows and new items across checked DBs unless Do not create new items; no new DB creation); **Deselect all databases** clears scope; web Do not create new items defaults checked and unchecked Apply confirms **"Are you sure you want to write X new items?"**; desktop Create new items defaults off and confirms count; desktop Import tab source bar defaults to `barcode-inventory/databases` (sim DB fallback), showing 18 scopes. A mistaken 4-DB multi-write that created 71,280 rows was rolled back via D1 Time Travel to 4,191 active products; defaults/confirmation now prevent recurrence.
+  - **Earlier retained layers:** data quality/enrichment previews, per-user last-10 multi-select undo, All databases view, move-to-database, category rename/delete, backup/Restore CLI+GUI and clean CoPOS adapter contract/fixtures.
+- **Older dated notes below** are chronological development history; their counts, Worker IDs, shell caches, and superseded behavior (e.g., old import target/scope or Move-to-category wording) are historical unless confirmed above.
+
+## Development history (newest-first historical notes; older counts/IDs superseded)
 
 - Working tree clean on `main`; README/HANDOFF updated.
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
