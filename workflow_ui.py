@@ -384,6 +384,7 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
         self._build_tasks_tab()
         self._build_activity_tab()
         self._build_users_tab()
+        self._build_access_tab()
 
     def _build_inbox_tab(self):
         tab = tk.Frame(self.notebook, padx=8, pady=8)
@@ -509,6 +510,36 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
         )
         frame.pack(fill="both", expand=True)
 
+    def _build_access_tab(self):
+        tab = tk.Frame(self.notebook, padx=8, pady=8)
+        self._access_tab_frame = tab
+        self.notebook.add(tab, text="Access log")
+        bar = tk.Frame(tab)
+        bar.pack(fill="x", pady=(0, 6))
+        ttk.Button(bar, text="Refresh access log", command=self.load_access_log).pack(side="left")
+        tk.Label(bar, text="Show:").pack(side="left", padx=(10, 4))
+        self.access_kind_var = tk.StringVar(value="Site access + changes")
+        self.access_kind_combo = ttk.Combobox(
+            bar, textvariable=self.access_kind_var, state="readonly", width=24,
+            values=["Site access + changes", "Site access only", "Changes only"],
+        )
+        self.access_kind_combo.pack(side="left")
+        self.access_kind_combo.bind("<<ComboboxSelected>>", lambda _e: self.load_access_log())
+        tk.Label(bar, text="Filter:").pack(side="left", padx=(10, 4))
+        self.access_search_var = tk.StringVar()
+        self.access_search_entry = ttk.Entry(bar, textvariable=self.access_search_var, width=24)
+        self.access_search_entry.pack(side="left")
+        self.access_search_entry.bind("<Return>", lambda _e: self.load_access_log())
+        ttk.Button(bar, text="Apply filter", command=self.load_access_log).pack(side="left", padx=(4, 0))
+        self.access_status_var = tk.StringVar(value="Admin only — site access + global changes")
+        tk.Label(bar, textvariable=self.access_status_var, fg="#666666").pack(side="left", padx=(10, 0))
+        frame, self.access_tree = _make_tree(
+            tab, ("time", "source", "actor", "role", "action", "target", "detail"),
+            ("Time", "Source", "User / actor", "Role", "Action", "Page / target", "Details"),
+            (140, 90, 130, 80, 160, 160, 380), height=18,
+        )
+        frame.pack(fill="both", expand=True)
+
     # -- identity / permission helpers --------------------------------------
     @property
     def identity(self):
@@ -563,7 +594,7 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
             self.btn_categories.configure(state=state_val)
         except Exception:
             pass
-        # Show/hide Users tab for admins
+        # Show/hide Users and Access log tabs for admins
         try:
             present = str(self._users_tab_frame) in [str(t) for t in self.notebook.tabs()]
             if self._can_manage_users():
@@ -571,6 +602,15 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
                     self.notebook.add(self._users_tab_frame, text="Users / aisles")
             elif present:
                 self.notebook.forget(self._users_tab_frame)
+        except Exception:
+            pass
+        try:
+            present = str(self._access_tab_frame) in [str(t) for t in self.notebook.tabs()]
+            if self._can_manage_users():
+                if not present:
+                    self.notebook.add(self._access_tab_frame, text="Access log")
+            elif present:
+                self.notebook.forget(self._access_tab_frame)
         except Exception:
             pass
         if self.on_identity:
@@ -656,6 +696,7 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
         self.load_activity()
         if self._can_manage_users():
             self.load_users()
+            self.load_access_log()
 
     def load_inbox(self):
         if not self.identity:
@@ -730,6 +771,58 @@ class WorkflowWindow(tk.Toplevel, LoginMixin):
                 str(e.get("at") or "")[:19].replace("T", " "), e.get("actor") or "System",
                 e.get("action") or "", self._aithe(e.get("db_slug")), e.get("target") or "", e.get("detail") or "",
             ))
+
+    def load_access_log(self):
+        if not self.identity or not self._can_manage_users():
+            return
+        kind = {"Site access + changes": "all", "Site access only": "access", "Changes only": "changes"}.get(
+            self.access_kind_var.get(), "all")
+        query = self.access_search_var.get().strip()
+        loader = getattr(self.client, "access_log", None)
+        if not callable(loader):
+            return
+        try:
+            data = loader(limit=300, kind=kind, query=query)
+        except WorkflowError as exc:
+            self._set_status(str(exc))
+            return
+        for iid in self.access_tree.get_children():
+            self.access_tree.delete(iid)
+        entries = data.get("entries") or []
+        for idx, e in enumerate(entries):
+            is_access = e.get("source") == "access"
+            action = str(e.get("action") or "")
+            if is_access:
+                action = "Sign in" if action == "login" else f"Page load ({action})"
+            target = str(e.get("page") or e.get("target") or "")
+            detail_parts = []
+            if not is_access and e.get("db_slug"):
+                detail_parts.append(self._aithe(e.get("db_slug")))
+            if not is_access and e.get("detail"):
+                detail_parts.append(str(e.get("detail")))
+            if is_access:
+                if e.get("path"):
+                    detail_parts.append(str(e.get("path")))
+                if e.get("client_ip"):
+                    detail_parts.append(f"IP {e.get('client_ip')}")
+                if e.get("user_agent"):
+                    detail_parts.append(str(e.get("user_agent")))
+            if e.get("device"):
+                detail_parts.append(f"device {e.get('device')}")
+            self.access_tree.insert("", "end", iid=f"a{idx}", values=(
+                str(e.get("at") or "")[:19].replace("T", " "),
+                "Site access" if is_access else "Change",
+                e.get("actor") or "unknown",
+                ROLE_LABELS.get(str(e.get("actor_role") or ""), e.get("actor_role") or ""),
+                action,
+                target,
+                " · ".join(detail_parts),
+            ))
+        counts = data.get("counts") or {}
+        self.access_status_var.set(
+            f"{int(counts.get('access') or 0)} site access · {int(counts.get('changes') or 0)} changes"
+            + (f" · filter: {query}" if query else "")
+        )
 
     def load_users(self):
         if not self.identity or not self._can_manage_users():

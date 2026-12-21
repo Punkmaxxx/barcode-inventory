@@ -19,13 +19,14 @@
 
 - Working tree clean and synced with GitHub `main`; `README.md`, `HANDOFF.md`, and sibling repo docs (`spoilage-tracker`, `spoilage-tracker-data`, `copos-bridge`, `copos-sim`) audited together.
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage app, and shared D1 database — is meant for multiple employees at once. Every change must be safe for concurrent writes and timely refresh.
-- **Production deployment:** Worker **`8a5108a0-e34f-463b-ab4e-eaae9bdc8bf8`**, shell cache **`spoiled-rotten-shell-v41`**; D1 `spoilage-tracker-db` migrations `0001`–`0015` applied (15 rows in `d1_migrations`, latest `0015_category_changes.sql`); separate CoPOS D1 `copos-tracker-db` holds 18,511 items.
+- **Production deployment:** Worker **`48f2cd5b-5b21-4592-8300-4c8f094d337f`**, shell cache **`spoiled-rotten-shell-v43`**; D1 `spoilage-tracker-db` migrations `0001`–`0016` applied (16 rows in `d1_migrations`, latest `0016_site_access_log.sql`); separate CoPOS D1 `copos-tracker-db` holds 18,511 items.
 - **Production D1 state (read-only 2026-12-21):** 18 databases (17 with active products), **4,191 active inventory products**; data-quality summary **84 duplicate groups (168 rows)**, missing **vendor 398 / cost 218 / category 812**, **3 invalid GS1** codes; 6 user accounts. Current schema uses vendor/srp/cost/shelf_stock/back_stock/discontinued (legacy fields removed by `0008_product_fields.sql`).
-- **Tests (all green 2026-12-21):** `test_inventory` **149/149** (Xvfb); web `npm test` **82/82**; desktop `test_spoilage` **39/39**; `copos-bridge` **49/49** (+ integration 1); `copos-sim` **42/42**; all `public/**/*.js` and `public/sw.js` pass `node --check`. Shared desktop modules (`workflow_client.py`, `workflow_ui.py`, `price_batches_ui.py`, `category_changes_ui.py`) are byte-identical between this repo and `spoilage-tracker`.
+- **Tests (all green 2026-12-21):** `test_inventory` **149/149** (Xvfb); web `npm test` **84/84**; desktop `test_spoilage` **39/39**; `copos-bridge` **49/49** (+ integration 1); `copos-sim` **42/42**; all `public/**/*.js` and `public/sw.js` pass `node --check`. Shared desktop modules (`workflow_client.py`, `workflow_ui.py`, `price_batches_ui.py`, `category_changes_ui.py`) are byte-identical between this repo and `spoilage-tracker`.
 - **Latest local/desktop + web parity changes:**
   - **Price batches** (0014): draft → manager/admin approval → scheduled effective date auto-apply (cron + lazy GET) or manual apply → rollback with previous snapshots/conflict skip; web and desktop shared UI/client; add-line **Auto-detect aisle (by UPC)** default on web + desktop first option, failed entries preserved, wrong-aisle errors name actual aisle (production UPC `812813025510` = Fruity Punch in dairy, cost 2.97).
   - **Category parity/approval** (web + desktop): header/web **Categories** modal and desktop Workflow… → **Categories…** (`category_changes_ui.py`), migration `0015_category_changes.sql`; request #1 `Bakery & Bread → Bread` approved by Zack and applied to 109 cloud products; responsive web audit layout with preserved form state and normalized/1-letter similar-name warnings.
   - **Multi-user workflow** (web + desktop shared client/UI): roles admin/manager/staff/readonly, per-aisle none/read/write/manage, **Finished tasks** filter/button + All tasks, `planogram_reset` labeled **Aisle reset**, Inbox unread default with Show read, mark-read route and finished/deleted-task auto-clear.
+  - **Admin-only site access log:** migration `0016_site_access_log.sql` adds `site_access_log`; authenticated page loads logged server-side (`run_worker_first = true` in `web/wrangler.toml`, path → app label) and successful `/api/login` logs `login` events; `GET /api/admin/access-log?kind=all|access|changes&q=&limit=` requires a signed-in admin session (non-admin 403, sync token refused) and merges access events with global `activity_log` changes (tasks, notes, edits, imports, category/price batches; no-op `sync-add` rows hidden). Web header **Access log** admin button/tab (filters All/Site access/Changes + search + source tags) and desktop shared `workflow_ui.py` Access log admin tab + `workflow_client.access_log()`; tests `tests/access-log.test.mjs` and desktop test assertions; production verified admin UI (18 access / 282 changes at check, access-only 18, changes-only 300) and smoke rows removed.
   - **Inventory web table:** sortable **SRP, Cost, Vendor** (Vendor after Cost), fixed compact widths — Status 84, UPC 118, Product flex, Brand 100, Category 138, **Size 92**, SRP 52, Cost 52, Vendor 76, Qty 44, Last scanned 104, Database 90; page max-width 1600; no horizontal overflow at 1280/1440; mobile cards hidden cells 2/9/11/12 with stock cell 10.
   - **CoPOS Bridge:** scope checkboxes drive the target dropdown (single target target-only; **Write selected databases** multi-writes matched rows and new items across checked DBs unless Do not create new items; no new DB creation); **Deselect all databases** clears scope; web Do not create new items defaults checked and unchecked Apply confirms **"Are you sure you want to write X new items?"**; desktop Create new items defaults off and confirms count; desktop Import tab source bar defaults to `barcode-inventory/databases` (sim DB fallback), showing 18 scopes. A mistaken 4-DB multi-write that created 71,280 rows was rolled back via D1 Time Travel to 4,191 active products; defaults/confirmation now prevent recurrence.
   - **Earlier retained layers:** data quality/enrichment previews, per-user last-10 multi-select undo, All databases view, move-to-database, category rename/delete, backup/Restore CLI+GUI and clean CoPOS adapter contract/fixtures.
@@ -57,8 +58,8 @@
   methods + **Price batches…** button in WorkflowWindow; web shared
   `public/price-batches.js` + `.css` loaded on `/inventory/` and `/spoilage/`
   with header **Price batches** button (admin/manager only). Latest deployed
-  Worker **`8a5108a0-e34f-463b-ab4e-eaae9bdc8bf8`**, shell cache
-  `spoiled-rotten-shell-v41`; live read-only checks: `/api/price-batches`
+  Worker **`48f2cd5b-5b21-4592-8300-4c8f094d337f`**, shell cache
+  `spoiled-rotten-shell-v43`; live read-only checks: `/api/price-batches`
   401 unauth / 200 admin (0 batches), web modal/new-draft form rendered, desktop
   PriceBatchesWindow logged in read-only showing 0 batches (no production
   writes). Tests: web **76/76** (+3 price-batch suites), inventory **149/149**,
@@ -91,8 +92,8 @@
   `/api/workflow/users|directory|tasks|notes|inbox`, per-aisle state/
   data-quality/activity/history/sync filtering, task CAS conflicts, claims,
   complete, @mentions and Brevo email (mocked). Latest deployed Worker
-  **`8a5108a0-e34f-463b-ab4e-eaae9bdc8bf8`**, shell cache
-  `spoiled-rotten-shell-v41`; finished-task visibility added (task filter/button
+  **`48f2cd5b-5b21-4592-8300-4c8f094d337f`**, shell cache
+  `spoiled-rotten-shell-v43`; finished-task visibility added (task filter/button
   **Finished tasks** / **All tasks**, UI status label `Finished`), task type
   `planogram_reset` now displays as **Aisle reset** in web/desktop forms and labels,
   and Inbox fixes: desktop shows unread only by default with a **Show read**

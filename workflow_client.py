@@ -351,6 +351,14 @@ class WorkflowClient:
     def activity(self, limit: int = 100):
         return self._request(f"/api/activity?limit={int(limit)}").get("entries") or []
 
+    def access_log(self, limit: int = 300, kind: str = "all", query: str = ""):
+        params = {"limit": str(int(limit))}
+        if kind and kind != "all":
+            params["kind"] = str(kind)
+        if query:
+            params["q"] = str(query)
+        return self._request("/api/admin/access-log?" + urllib.parse.urlencode(params))
+
     def list_tasks(self, status: str = "active", task_type: str = "", db_slug: str = "", assignee: str = "", include_done: bool = False):
         params = {"limit": "300"}
         if include_done or status == "all":

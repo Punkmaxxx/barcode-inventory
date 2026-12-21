@@ -3722,6 +3722,26 @@ class FakeWorkflowClient:
         return [{"id": 1, "at": "2026-12-20T10:00:00.000Z", "actor": "Manager One", "action": "task-create",
                  "db_slug": "dairy", "target": "10", "detail": "created task"}]
 
+    def access_log(self, limit=300, kind="all", query=""):
+        self.calls.append(("access_log", kind, query))
+        entries = [
+            {"source": "access", "id": "access:2", "at": "2026-12-21T05:00:00.000Z", "actor": "Admin One",
+             "username": "admin1", "actor_role": "admin", "action": "page-load", "page": "Barcode Inventory",
+             "path": "/inventory/", "device": "desk", "client_ip": "203.0.113.1", "user_agent": "TestBrowser/1.0"},
+            {"source": "changes", "id": "change:1", "at": "2026-12-21T04:59:00.000Z", "actor": "Manager One",
+             "actor_role": "manager", "action": "task-create", "db_slug": "dairy", "target": "10",
+             "detail": "created task", "device": "browser"},
+        ]
+        if kind and kind != "all":
+            entries = [e for e in entries if e["source"] == kind]
+        if query:
+            q = query.lower()
+            entries = [e for e in entries if q in " ".join(str(v) for v in e.values()).lower()]
+        return {"entries": entries, "counts": {
+            "access": sum(1 for e in entries if e["source"] == "access"),
+            "changes": sum(1 for e in entries if e["source"] == "changes"),
+        }}
+
     def list_tasks(self, status="active", task_type="", db_slug="", assignee="", include_done=False):
         self.calls.append(("list_tasks", status, task_type, db_slug, assignee))
         return {"tasks": [dict(t) for t in self.tasks]}
@@ -3901,8 +3921,9 @@ class TestWorkflowGui(unittest.TestCase):
         self.assertTrue(win.inbox_show_read_var.get())
         win.inbox_show_read_var.set(False); win.load_inbox()
         self.assertEqual(len(win.activity_tree.get_children()), 1)
-        # Users tab hidden for manager.
+        # Users and Access log tabs hidden for manager (admin-only).
         self.assertNotIn(str(win._users_tab_frame), [str(t) for t in win.notebook.tabs()])
+        self.assertNotIn(str(win._access_tab_frame), [str(t) for t in win.notebook.tabs()])
         # Select task, load notes, post a note.
         win.tasks_tree.selection_set("10")
         win._on_task_select()
@@ -3941,7 +3962,16 @@ class TestWorkflowGui(unittest.TestCase):
         win = workflow_ui.WorkflowWindow(self.root, client=client, app_name="Test")
         self.root.update()
         self.assertIn(str(win._users_tab_frame), [str(t) for t in win.notebook.tabs()])
+        self.assertIn(str(win._access_tab_frame), [str(t) for t in win.notebook.tabs()])
         self.assertEqual(len(win.users_tree.get_children()), 2)
+        self.assertEqual(len(win.access_tree.get_children()), 2)
+        self.assertIn("1 site access", win.access_status_var.get())
+        self.assertIn("1 changes", win.access_status_var.get())
+        win.access_kind_var.set("Site access only")
+        win.access_search_var.set("admin")
+        win.load_access_log()
+        self.assertEqual(len(win.access_tree.get_children()), 1)
+        self.assertTrue(any(c[0] == "access_log" and c[2] == "admin" for c in client.calls))
         # Task editor creates a task.
         editor = workflow_ui.TaskEditor(win, client, client.directory(), win.identity["aisles"], on_done=lambda _t: win.refresh_all())
         self.root.update()
