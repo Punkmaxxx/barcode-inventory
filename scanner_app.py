@@ -359,6 +359,11 @@ class DetailPopover(tk.Toplevel):
             widget.insert("1.0", initial)
             widget.bind("<Key>", clear_status)
             bind_replace_paste(widget)
+            # Multiline fields keep Enter for newlines; Ctrl+Enter saves & closes.
+            widget.bind("<Control-Return>",
+                        lambda e: (self._save(close_after=True), "break")[1])
+            widget.bind("<Control-KP_Enter>",
+                        lambda e: (self._save(close_after=True), "break")[1])
             self.text_widgets[key] = widget
             return widget
 
@@ -515,6 +520,8 @@ class DetailPopover(tk.Toplevel):
 
         self._refresh_info()
         self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<Return>", self._on_enter_save)
+        self.bind("<KP_Enter>", self._on_enter_save)
         self.lift()
         self.focus_set()
 
@@ -662,6 +669,19 @@ class DetailPopover(tk.Toplevel):
         if supports:
             return self.on_save(self.row["upc"], fields, base_fields=base_fields)
         return self.on_save(self.row["upc"], fields)
+
+    def _on_enter_save(self, event=None):
+        """Enter / numpad Enter in single-line fields saves and closes the editor."""
+        try:
+            widget = self.focus_get()
+        except tk.TclError:
+            widget = None
+        if isinstance(widget, tk.Text):
+            return None  # Enter inserts a newline in multiline fields
+        if isinstance(widget, (tk.Button, ttk.Button)):
+            return None  # let button activation handle itself
+        self._save(close_after=True)
+        return "break"
 
     def _save(self, close_after: bool = False) -> None:
         """Validate the form and persist it through the on_save callback.

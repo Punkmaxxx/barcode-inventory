@@ -4238,6 +4238,88 @@ class TestDetailPopoverPaste(unittest.TestCase):
         self.assertEqual(desc.get("1.0", "end-1c"), "helPASTEDrld")
 
 
+class TestDetailPopoverEnterSave(unittest.TestCase):
+    def setUp(self):
+        import tkinter as tk
+        self.root = tk.Tk()
+        self.root.geometry("700x820")
+        self.row = {"upc": "729943853626", "title": "HELLO WORLD",
+                    "brand": "", "vendor": "", "category": "", "size": "",
+                    "gpc_category": "", "image_url": "", "srp": None, "cost": None,
+                    "shelf_stock": 0, "back_stock": 0, "quantity_on_hand": 0,
+                    "description": "hello world", "allergens": "", "ingredients": "",
+                    "nutriments": "{}", "discontinued": 0, "manually_populated": 0,
+                    "lookup_status": "found", "lookup_sources": "",
+                    "created_at": "", "updated_at": ""}
+
+    def tearDown(self):
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _make(self, saved):
+        def on_save(upc, fields, base_fields=None):
+            saved.append((upc, fields, base_fields))
+            merged = dict(self.row)
+            merged.update(fields)
+            return True, merged
+        dlg = DetailPopover(self.root, self.row, on_save=on_save)
+        self.root.update()
+        return dlg
+
+    def _entry_for(self, dlg, key):
+        import tkinter as tk
+        target = str(dlg.vars[key])
+        def walk(w):
+            for child in w.winfo_children():
+                if isinstance(child, tk.Entry) and str(child.cget("textvariable")) == target:
+                    return child
+                found = walk(child)
+                if found is not None:
+                    return found
+            return None
+        return walk(dlg)
+
+    def test_enter_and_keypad_enter_save_and_close(self):
+        saved = []
+        dlg = self._make(saved)
+        entry = self._entry_for(dlg, "title")
+        dlg.vars["title"].set("NEW TITLE")
+        entry.focus_force(); self.root.update()
+        entry.event_generate("<Return>")
+        self.root.update()
+        self.assertEqual(saved[0][1], {"title": "NEW TITLE"})
+        self.assertFalse(dlg.winfo_exists(), "Enter should save and close")
+        # Numpad Enter too.
+        saved2 = []
+        dlg2 = self._make(saved2)
+        e2 = self._entry_for(dlg2, "brand")
+        dlg2.vars["brand"].set("NEW BRAND")
+        e2.focus_force(); self.root.update()
+        e2.event_generate("<KP_Enter>")
+        self.root.update()
+        self.assertEqual(saved2[0][1], {"brand": "NEW BRAND"})
+        self.assertFalse(dlg2.winfo_exists(), "KP_Enter should save and close")
+
+    def test_multiline_enter_adds_newline_and_ctrl_enter_saves(self):
+        saved = []
+        dlg = self._make(saved)
+        desc = dlg.text_widgets["description"]
+        desc.focus_force(); self.root.update()
+        desc.mark_set("insert", "end-1c")
+        desc.event_generate("<Return>")
+        self.root.update()
+        self.assertTrue(dlg.winfo_exists(), "plain Enter in multiline Text stays open")
+        self.assertIn("\n", desc.get("1.0", "end-1c"))
+        desc.insert("end-1c", "changed")
+        desc.event_generate("<Control-Return>")
+        self.root.update()
+        self.assertFalse(dlg.winfo_exists(), "Ctrl+Enter saves and closes from Text")
+        self.assertIn("description", saved[0][1])
+        self.assertIn("changed", saved[0][1]["description"])
+
+
 class TestManualPopulatedGui(unittest.TestCase):
     def setUp(self):
         import tkinter as tk
