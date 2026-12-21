@@ -4156,11 +4156,16 @@ class TestManualPopulatedGui(unittest.TestCase):
             pass
         shutil.rmtree(self.td, ignore_errors=True)
 
-    def test_main_table_status_shows_manual_and_hides_lookup_found_label(self):
+    def test_main_table_omits_lookup_column_and_details_show_manual(self):
         self.app.refresh_list()
         self.root.update()
         item = self.app.tree.item("012000161001")
-        self.assertEqual(item["values"][8], "Manual")
+        self.assertEqual(len(item["values"]), 9)
+        self.assertEqual(item["values"][8], "Dairy")
+        headings = [str(self.app.tree.heading(c)["text"]) for c in self.app.tree["columns"]]
+        self.assertNotIn("Lookup", headings)
+        self.assertEqual(headings, ["UPC/EAN", "Product", "Brand", "Category",
+                                    "Size", "SRP", "Cost", "Qty", "Database"])
         row = self.app.db.get("012000161001")
         dlg = DetailPopover(self.root, row,
                             on_save=lambda upc, fields, base_fields=None: (True, row))
@@ -4175,11 +4180,91 @@ class TestManualPopulatedGui(unittest.TestCase):
         fields, err = dlg._collect_fields()
         self.assertEqual(fields["manually_populated"], 0)
         dlg.destroy()
-        # When unchecked in the database, the normal ? unknown status returns.
+        # Unchecking still leaves the table clean (no Lookup column).
         self.app.db.update_fields("012000161001", {"manually_populated": 0}, history=False)
         self.app.refresh_list()
         self.root.update()
-        self.assertEqual(self.app.tree.item("012000161001")["values"][8], "? unknown")
+        item2 = self.app.tree.item("012000161001")
+        self.assertEqual(len(item2["values"]), 9)
+        self.assertEqual(item2["values"][8], "Dairy")
+
+
+class TestTreeHeaderInteractions(unittest.TestCase):
+    def setUp(self):
+        import tkinter as tk
+        self.td = tempfile.mkdtemp()
+        self.registry = DatabaseRegistry(base_dir=Path(self.td) / "databases")
+        d = self.registry.open("Dairy")
+        try:
+            d.record_scan("012000161001", {"lookup_status": "found", "title": "Zebra Milk", "category": "Snacks"}, [], 1)
+            d.record_scan("012000161002", {"lookup_status": "found", "title": "Apple Juice", "category": "Beverages"}, [], 1)
+            d.record_scan("012000161003", {"lookup_status": "found", "title": "Milk", "category": "Cheese"}, [], 1)
+        finally:
+            d.close()
+        self.root = tk.Tk()
+        self.root.geometry("1200x820")
+        self.app = ScannerApp(self.root, registry=self.registry, label="Dairy")
+        self.root.update()
+        self.root.update_idletasks()
+
+    def tearDown(self):
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+        shutil.rmtree(self.td, ignore_errors=True)
+
+    def _col_geometry(self, col):
+        x = 0
+        for c in self.app.tree["columns"]:
+            w = int(self.app.tree.column(c, "width"))
+            if c == col:
+                return x, w
+            x += w
+        raise AssertionError(col)
+
+    def test_category_header_sorts_and_separator_resizes_without_opening_editor(self):
+        tree = self.app.tree
+        x, w = self._col_geometry("category")
+        cx, sep = x + w // 2, x + w
+        tree.event_generate("<Button-1>", x=cx, y=8)
+        tree.event_generate("<ButtonRelease-1>", x=cx, y=8)
+        self.root.update()
+        self.assertEqual(self.app._sort_col, "category")
+        self.assertEqual(self.app._sort_desc, False)
+        self.assertIn("▲", tree.heading("category")["text"])
+        tree.event_generate("<Button-1>", x=cx, y=8)
+        tree.event_generate("<ButtonRelease-1>", x=cx, y=8)
+        self.root.update()
+        self.assertEqual(self.app._sort_col, "category")
+        self.assertTrue(self.app._sort_desc)
+        self.assertIn("▼", tree.heading("category")["text"])
+        # Second click sorts by category descending (Snacks, Cheese, Beverages).
+        vals = [tree.item(i, "values")[3] for i in tree.get_children()]
+        self.assertEqual(vals, ["Snacks", "Cheese", "Beverages"])
+        # Drag the Category column separator: width changes, no category editor opens.
+        w0 = int(tree.column("category", "width"))
+        tree.event_generate("<Button-1>", x=sep - 1, y=8)
+        tree.event_generate("<B1-Motion>", x=sep + 55, y=8)
+        tree.event_generate("<ButtonRelease-1>", x=sep + 55, y=8)
+        self.root.update()
+        self.root.after(60, lambda: None)
+        self.root.update()
+        self.assertGreater(int(tree.column("category", "width")), w0)
+        self.assertIsNone(getattr(self.app, "_cat_editor", None))
+        # Clicking a real data-row category cell still opens the inline editor.
+        first = tree.get_children()[0]
+        bbox = tree.bbox(first, "category")
+        self.assertTrue(bbox)
+        bx, by, bw, bh = bbox
+        tree.event_generate("<Button-1>", x=bx + bw // 2, y=by + bh // 2)
+        tree.event_generate("<ButtonRelease-1>", x=bx + bw // 2, y=by + bh // 2)
+        self.root.update()
+        import time as _time
+        _time.sleep(0.1)
+        self.root.update()
+        self.assertIsNotNone(getattr(self.app, "_cat_editor", None))
+        self.app._close_inline_category_editor()
 
 
 class TestCoposPopulate(unittest.TestCase):
