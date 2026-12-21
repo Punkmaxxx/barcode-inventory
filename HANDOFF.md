@@ -41,8 +41,8 @@
   methods + **Price batches…** button in WorkflowWindow; web shared
   `public/price-batches.js` + `.css` loaded on `/inventory/` and `/spoilage/`
   with header **Price batches** button (admin/manager only). Latest deployed
-  Worker **`001f0f0d-78a8-4204-b788-c9881eb452ab`**, shell cache
-  `spoiled-rotten-shell-v31`; live read-only checks: `/api/price-batches`
+  Worker **`472139fe-58f1-4233-abb1-b97a7c74e633`**, shell cache
+  `spoiled-rotten-shell-v32`; live read-only checks: `/api/price-batches`
   401 unauth / 200 admin (0 batches), web modal/new-draft form rendered, desktop
   PriceBatchesWindow logged in read-only showing 0 batches (no production
   writes). Tests: web **76/76** (+3 price-batch suites), inventory **149/149**,
@@ -75,8 +75,8 @@
   `/api/workflow/users|directory|tasks|notes|inbox`, per-aisle state/
   data-quality/activity/history/sync filtering, task CAS conflicts, claims,
   complete, @mentions and Brevo email (mocked). Latest deployed Worker
-  **`001f0f0d-78a8-4204-b788-c9881eb452ab`**, shell cache
-  `spoiled-rotten-shell-v31`; finished-task visibility added (task filter/button
+  **`472139fe-58f1-4233-abb1-b97a7c74e633`**, shell cache
+  `spoiled-rotten-shell-v32`; finished-task visibility added (task filter/button
   **Finished tasks** / **All tasks**, UI status label `Finished`), task type
   `planogram_reset` now displays as **Aisle reset** in web/desktop forms and labels,
   and Inbox fixes: desktop shows unread only by default with a **Show read**
