@@ -220,6 +220,18 @@ def sort_rows(rows, column, descending=False):
     return sorted(rows, key=key, reverse=descending)
 
 
+def needs_lookup_highlight(row: dict) -> bool:
+    """True when a row should get the web-style "Not found" warning tint.
+
+    Matches the web inventory table: highlight products whose lookup status is
+    not "found", unless the product is marked as manually populated (ticking
+    that box removes the Found / Not found highlight in the main table).
+    """
+    if coerce_flag_safe(row.get("manually_populated"), "manually_populated"):
+        return False
+    return (row.get("lookup_status") or "").strip().lower() != "found"
+
+
 # ── Product detail popover ───────────────────────────────────────────
 
 class DetailPopover(tk.Toplevel):
@@ -2191,9 +2203,11 @@ class ScannerApp:
         self.tree.bind("<Double-1>", self._on_tree_double_click)
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_selection)
 
-        # Alternating row colors + audit catalog highlights (tags)
+        # Alternating row colors + Not found highlight + audit catalog highlights
         self.tree.tag_configure("even", background=MAC["card"])
         self.tree.tag_configure("odd", background="#FAFAFA")
+        self.tree.tag_configure("not-found", background="#FFF8E1",
+                                foreground="#5C4A00")
         self.tree.tag_configure("audit-new", background="#DCFCE7",
                                 foreground="#166534")
         self.tree.tag_configure("audit-missing", background="#FFEDD5",
@@ -2379,7 +2393,8 @@ class ScannerApp:
         scanned, new_set = marks["scanned"], marks["new"]
         highlights = bool(getattr(self, "audit_mode", False))
         for idx, r in enumerate(rows):
-            tag = "even" if idx % 2 == 0 else "odd"
+            tag = ("not-found" if needs_lookup_highlight(r)
+                   else ("even" if idx % 2 == 0 else "odd"))
             if highlights:
                 if r["upc"] in new_set:
                     tag = "audit-new"
@@ -3545,7 +3560,8 @@ class ScannerApp:
         for iid in self.tree.get_children():
             self.tree.delete(iid)
         for idx, r in enumerate(rows):
-            tag = "even" if idx % 2 == 0 else "odd"
+            tag = ("not-found" if needs_lookup_highlight(r)
+                   else ("even" if idx % 2 == 0 else "odd"))
             title = r.get("title") or "(unknown)"
             if coerce_flag_safe(r.get("discontinued")):
                 title = "DISCONTINUED · " + title

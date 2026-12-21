@@ -27,7 +27,8 @@ import inventory_db
 from inventory_db import (DEFAULT_DATABASE_LABEL, DatabaseRegistry,
                           InventoryDB, display_label, is_valid_gtin,
                           normalize_code, slugify)
-from scanner_app import DetailPopover, ScannerApp, is_rapid_sequence, sort_rows
+from scanner_app import (DetailPopover, ScannerApp, is_rapid_sequence,
+                          needs_lookup_highlight, sort_rows)
 
 
 class TestGtinValidation(unittest.TestCase):
@@ -4320,6 +4321,32 @@ class TestDetailPopoverEnterSave(unittest.TestCase):
         self.assertIn("changed", saved[0][1]["description"])
 
 
+class TestNotFoundHighlight(unittest.TestCase):
+    """Desktop table highlight matches the web `.level-notfound` rule."""
+
+    def test_not_found_rows_highlight(self):
+        self.assertTrue(needs_lookup_highlight({"lookup_status": "not_found"}))
+        self.assertTrue(needs_lookup_highlight({"lookup_status": ""}))
+        self.assertTrue(needs_lookup_highlight({}))
+
+    def test_found_rows_do_not_highlight(self):
+        self.assertFalse(needs_lookup_highlight({"lookup_status": "found"}))
+        self.assertFalse(needs_lookup_highlight({"lookup_status": "FOUND"}))
+
+    def test_manual_populate_unhighlights(self):
+        self.assertFalse(needs_lookup_highlight(
+            {"lookup_status": "not_found", "manually_populated": 1}))
+        self.assertFalse(needs_lookup_highlight(
+            {"lookup_status": "not_found", "manually_populated": "1"}))
+        self.assertFalse(needs_lookup_highlight(
+            {"lookup_status": "", "manually_populated": True}))
+        # Unchecked / missing flag keeps the highlight.
+        self.assertTrue(needs_lookup_highlight(
+            {"lookup_status": "not_found", "manually_populated": 0}))
+        self.assertTrue(needs_lookup_highlight(
+            {"lookup_status": "not_found", "manually_populated": "0"}))
+
+
 class TestManualPopulatedGui(unittest.TestCase):
     def setUp(self):
         import tkinter as tk
@@ -4329,6 +4356,7 @@ class TestManualPopulatedGui(unittest.TestCase):
         try:
             d.record_scan("012000161001", {"lookup_status": "not_found", "title": "Mystery Item"}, [], 1)
             d.update_fields("012000161001", {"manually_populated": 1}, history=False)
+            d.record_scan("012000161002", {"lookup_status": "found", "title": "Identified Item"}, ["seed"], 2)
         finally:
             d.close()
         self.root = tk.Tk()
@@ -4373,6 +4401,27 @@ class TestManualPopulatedGui(unittest.TestCase):
         item2 = self.app.tree.item("012000161001")
         self.assertEqual(len(item2["values"]), 9)
         self.assertEqual(item2["values"][8], "Dairy")
+        # ... and restores the Not found row highlight (web parity).
+        self.assertIn("not-found", item2["tags"])
+
+    def test_not_found_row_tags_follow_manual_populate_checkbox(self):
+        self.app.refresh_list()
+        self.root.update()
+        # Manual flag ticked: not highlighted; found row also normal (even/odd).
+        self.assertNotIn("not-found", self.app.tree.item("012000161001")["tags"])
+        self.assertNotIn("not-found", self.app.tree.item("012000161002")["tags"])
+        self.assertIn(self.app.tree.item("012000161002")["tags"][0], ("even", "odd"))
+        # Uncheck via the real save path -> row picks up the warning tint.
+        ok, row = self.app._save_product("012000161001", {"manually_populated": 0})
+        self.assertTrue(ok)
+        self.root.update()
+        self.assertIn("not-found", self.app.tree.item("012000161001")["tags"])
+        self.assertNotIn("not-found", self.app.tree.item("012000161002")["tags"])
+        # Re-tick via the real save path -> highlight removed again.
+        ok, row = self.app._save_product("012000161001", {"manually_populated": 1})
+        self.assertTrue(ok)
+        self.root.update()
+        self.assertNotIn("not-found", self.app.tree.item("012000161001")["tags"])
 
 
 class TestTreeHeaderInteractions(unittest.TestCase):
