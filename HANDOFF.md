@@ -17,6 +17,11 @@
 
 ## PySide6 desktop UI port-back (2026-12-24 — latest)
 
+- **Compact toolbar**: discontinued flag lives only in the product edit dialog;
+  main-screen qty `+1/-1` buttons and the redundant Tools dropdown were
+  removed. Search, Category selector, Re-lookup and Delete share one row;
+  Undo, Data quality, Populate from CoPOS, Move to, Add/Manage categories,
+  Price batches and Category changes are direct toolbar buttons.
 - **Typography follows the desktop**: `suiteqt/theme.py` reads GNOME
   `font-name` / `monospace-font-name` / `text-scaling-factor` via `gsettings`
   and derives every QSS/inline font size from the effective base size (so a
