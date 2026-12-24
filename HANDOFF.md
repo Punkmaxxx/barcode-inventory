@@ -46,7 +46,7 @@
   `main()` (`ensure_demo_databases` remains available for explicit temp/demo
   folders; `prepare_demo.py` copies into git-ignored `data/`).
 - **Tests (2026-12-24, all green):** legacy/data `test_inventory.py`
-  **171/171** (`xvfb-run -a python3 -m unittest test_inventory -q`);
+  **172/172** (`xvfb-run -a python3 -m unittest test_inventory -q`);
   `inventory_qt/tests` **174/174**; `suiteqt/tests` **36/36** (offscreen, temp
   synthetic data, no network, no real store data):
   `QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s inventory_qt/tests -q`
