@@ -31,6 +31,13 @@
   launch, table-focused scanner bursts, wipe cancels pending lookups,
   read-only Data quality view, Live Mode CoPOS populate, preserved sort on
   database switch. Tests: `inventory_qt` 179, `suiteqt` 40.
+- **Qt-native workflow polish**: QSettings persistence of window geometry/state,
+  last search, sort column/order, quick filters and recent databases; visible
+  match counts; search/quick keyboard shortcuts (Ctrl+F/F5/Esc/F2/Delete/
+  Ctrl+Z/Ctrl+E) with Help→Keyboard shortcuts; quick filter chips (Missing
+  info / Low stock / Discontinued); unsaved-change guard on Details; Help→
+  Health & diagnostics (copyable local report); File→Recent databases. Tests:
+  `inventory_qt` 183, `suiteqt` 45.
 - **Typography follows the desktop**: `suiteqt/theme.py` reads GNOME
   `font-name` / `monospace-font-name` / `text-scaling-factor` via `gsettings`
   and derives every QSS/inline font size from the effective base size (so a
@@ -48,7 +55,7 @@
   `dq_ui.py`, `workflow_tools.py`, `prepare_demo.py`, `tests/`), shared
   `suiteqt/` (byte-identical across the four desktop repos: theme/models/
   widgets/tableview/layouts/scan/dialogs/workers/workflow_ui/upstream) +
-  `suiteqt/tests/` (framework 22, workflow UI 14, cross-app integration 4 = 40). Upstream data/logic
+  `suiteqt/tests/` (framework 27, workflow UI 14, cross-app integration 4 = 45). Upstream data/logic
   modules are untouched; `inventory_qt/bridge.py` still resolves local modules
   via `suiteqt.upstream` (`INVENTORY_REPO` / `SUITE_ROOT` overrides).
 - **Parity gaps closed in this port-back:** toolbar **Move to:** bulk move
@@ -68,7 +75,7 @@
   folders; `prepare_demo.py` copies into git-ignored `data/`).
 - **Tests (2026-12-24, all green):** legacy/data `test_inventory.py`
   **172/172** (`xvfb-run -a python3 -m unittest test_inventory -q`);
-  `inventory_qt/tests` **179/179**; `suiteqt/tests` **40/40** (offscreen, temp
+  `inventory_qt/tests` **183/183**; `suiteqt/tests` **45/45** (offscreen, temp
   synthetic data, no network, no real store data):
   `QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s inventory_qt/tests -q`
   and `… -s suiteqt/tests -q` (run with the PySide6 venv interpreter).
