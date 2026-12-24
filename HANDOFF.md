@@ -36,7 +36,8 @@
   match counts; search/quick keyboard shortcuts (Ctrl+F/F5/Esc/F2/Delete/
   Ctrl+Z/Ctrl+E) with Help→Keyboard shortcuts; quick filter chips (Missing
   info / Low stock / Discontinued); unsaved-change guard on Details; Help→
-  Health & diagnostics (copyable local report); File→Recent databases. Tests:
+  Health & diagnostics (copyable local report); sticky first-column overlay only
+  after horizontal scrolling (no header/selection seam at offset 0); File→Recent databases. Tests:
   `inventory_qt` 183, `suiteqt` 45.
 - **Typography follows the desktop**: `suiteqt/theme.py` reads GNOME
   `font-name` / `monospace-font-name` / `text-scaling-factor` via `gsettings`
