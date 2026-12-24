@@ -22,6 +22,15 @@
   removed. Search, Category selector, Re-lookup and Delete share one row;
   Undo, Data quality, Populate from CoPOS, Move to, Add/Manage categories,
   Price batches and Category changes are direct toolbar buttons.
+- **Table UX + parity fixes**: status pills (inventory Status column),
+  Columns menu (show/hide/reorder/reset with QSettings), sticky UPC column,
+  Ctrl+C/copy context menu, non-blocking toasts, FlowLayout toolbar wrap,
+  no Stretch headings / duplicate sort arrows, non-modal product Details
+  with Enter/Ctrl+Enter save shortcuts, audit-dialog qty scanner burst +
+  Enter confirm, default sibling spoilage store + automatic Spoilage check
+  launch, table-focused scanner bursts, wipe cancels pending lookups,
+  read-only Data quality view, Live Mode CoPOS populate, preserved sort on
+  database switch. Tests: `inventory_qt` 179, `suiteqt` 40.
 - **Typography follows the desktop**: `suiteqt/theme.py` reads GNOME
   `font-name` / `monospace-font-name` / `text-scaling-factor` via `gsettings`
   and derives every QSS/inline font size from the effective base size (so a
@@ -38,8 +47,8 @@
   `models.py`, `cloud_ui.py`, `category_manage.py`, `copos_populate_qt.py`,
   `dq_ui.py`, `workflow_tools.py`, `prepare_demo.py`, `tests/`), shared
   `suiteqt/` (byte-identical across the four desktop repos: theme/models/
-  widgets/scan/dialogs/workers/workflow_ui/upstream) + `suiteqt/tests/`
-  (framework 18, workflow UI 14, cross-app integration 4). Upstream data/logic
+  widgets/tableview/layouts/scan/dialogs/workers/workflow_ui/upstream) +
+  `suiteqt/tests/` (framework 22, workflow UI 14, cross-app integration 4 = 40). Upstream data/logic
   modules are untouched; `inventory_qt/bridge.py` still resolves local modules
   via `suiteqt.upstream` (`INVENTORY_REPO` / `SUITE_ROOT` overrides).
 - **Parity gaps closed in this port-back:** toolbar **Move to:** bulk move
@@ -59,7 +68,7 @@
   folders; `prepare_demo.py` copies into git-ignored `data/`).
 - **Tests (2026-12-24, all green):** legacy/data `test_inventory.py`
   **172/172** (`xvfb-run -a python3 -m unittest test_inventory -q`);
-  `inventory_qt/tests` **174/174**; `suiteqt/tests` **36/36** (offscreen, temp
+  `inventory_qt/tests` **179/179**; `suiteqt/tests` **40/40** (offscreen, temp
   synthetic data, no network, no real store data):
   `QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s inventory_qt/tests -q`
   and `… -s suiteqt/tests -q` (run with the PySide6 venv interpreter).
