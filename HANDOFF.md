@@ -17,6 +17,18 @@
 
 ## PySide6 desktop UI port-back (2026-12-24 — latest)
 
+- **Details dialog simplification + external URL fix (2026-12-24):**
+  `ProductDetailsDialog` and legacy `DetailPopover` now omit the **Allergens**,
+  **Ingredients**, and **Nutrition (JSON)** inputs (`nutriments` validation
+  removed from field collection; legacy values stay in the schema/exports/sync
+  and are untouched when other edits save). The product image button is now
+  labelled **Image** (Qt + Tk). Fixed `_handle_open_url`: GS1 lookup / product
+  image / Data-quality GS1 Verified links no longer fall through to the
+  Spoilage check deep-link callback; external URLs go to the injected URL
+  opener or system browser, while `open_spoilage_check()` remains the only
+  caller of `open_link_callback`. Web `/inventory/` product modal omits the
+  same three fields. Tests: inventory Qt **188/188**, Tk **173/173**, web
+  **119/119** (`ui-parity.test.mjs` asserts the legacy modal inputs are gone).
 - **GUI feature wave (#11/#16/#16a/#20)**: inventory toolbar converted from
   long button rows to compact dropdown sets (**Databases ▾ / Sync ▾ /
   Product ▾ / Tools ▾ / Categories ▾ / Audit ▾ / Columns ▾** + **Bulk ▾** on
