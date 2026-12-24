@@ -8,12 +8,54 @@
 | | |
 |---|---|
 | **Name** | Barcode Inventory Scanner |
-| **What it is** | Local-first inventory app: HID barcode scanner → product lookup → SQLite with quantities. Tkinter GUI + terminal CLI. |
-| **Language** | Python 3.10+ (tested on 3.14), stdlib only (Pillow optional) |
+| **What it is** | Local-first inventory app: HID barcode scanner → product lookup → SQLite with quantities. PySide6 GUI (legacy Tk one-release escape hatch) + terminal CLI. |
+| **Language** | Python 3.10+ (tested on 3.14); stdlib + PySide6 6.12 for the Qt UI (Pillow optional) |
 | **Local path** | `/home/zoat/Public/sandbox/barcode-inventory` |
 | **Remote** | https://github.com/Punkmaxxx/barcode-inventory (public, branch `main`) |
 | **Owner** | Punkmaxxx |
 | **Entry points** | `scanner_app.py` (GUI), `barcode_scanner.py` (CLI) |
+
+## PySide6 desktop UI port-back (2026-12-24 — latest)
+
+- **`scanner_app.py` launches the PySide6 (Qt 6 Widgets) UI by default** via
+  `inventory_qt.app.main()`; the Tk module stays importable (`test_inventory.py`
+  imports its classes/messagebox patches unchanged) and is the one-release
+  escape hatch: `--legacy-tk`, `GROCERY_UI=tk` or `GROCERY_UI=tkinter`. If
+  PySide6 cannot be imported the launcher prints a warning and falls back to Tk.
+- **New layout:** `inventory_qt/` (`app.py`, `bridge.py`, `dialogs.py`,
+  `models.py`, `cloud_ui.py`, `category_manage.py`, `copos_populate_qt.py`,
+  `dq_ui.py`, `workflow_tools.py`, `prepare_demo.py`, `tests/`), shared
+  `suiteqt/` (byte-identical across the four desktop repos: theme/models/
+  widgets/scan/dialogs/workers/workflow_ui/upstream) + `suiteqt/tests/`
+  (framework 18, workflow UI 14, cross-app integration 4). Upstream data/logic
+  modules are untouched; `inventory_qt/bridge.py` still resolves local modules
+  via `suiteqt.upstream` (`INVENTORY_REPO` / `SUITE_ROOT` overrides).
+- **Parity gaps closed in this port-back:** toolbar **Move to:** bulk move
+  (`MoveToDatabaseDialog` + `move_selected_to_database` local/Live Mode/cloud
+  move enqueue/duplicate+unknown+all-view guards), **inline Category cell
+  editor** (`InlineCategoryCombo` on single/double click, Escape cancels,
+  commit through `set_category_for_code`) + multi-select quick category combo
+  (`set_category_for_codes`, blank clears), local-mode **CloudAgent** wiring
+  (`_init_cloud_agent` auto-enabled only for the default `databases/` registry
+  when configured or `sync_background=True`, `SyncedInventoryDB` wrapper in
+  `_open_label_db`, 200 ms event poll timer for log/status/refresh + header
+  cloud status, `_stop_cloud_agent`, additive `_exit_cloud_merge` under
+  `cloud_sync.merge_catalogs`), and data-quality apply cloud edit enqueue.
+- **Defaults preserved:** default `databases/` registry, `cloud-sync.json`,
+  `workflow-session.json` next to the scripts; no automatic demo seeding in
+  `main()` (`ensure_demo_databases` remains available for explicit temp/demo
+  folders; `prepare_demo.py` copies into git-ignored `data/`).
+- **Tests (2026-12-24, all green):** legacy/data `test_inventory.py`
+  **171/171** (`xvfb-run -a python3 -m unittest test_inventory -q`);
+  `inventory_qt/tests` **174/174**; `suiteqt/tests` **36/36** (offscreen, temp
+  synthetic data, no network, no real store data):
+  `QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s inventory_qt/tests -q`
+  and `… -s suiteqt/tests -q` (run with the PySide6 venv interpreter).
+- **Remaining / next:** field sign-off then remove the Tk escape hatch and Tk
+  UI modules; Linux `.deb` PySide6 runtime (`python3-pyside6.*` or vendored
+  `PySide6-Essentials` + xcb/EGL libs) and data-root split; Windows PyInstaller
+  onedir + per-user Inno Setup on Windows CI (no cross-compile). Web/D1
+  behavior unchanged.
 
 ## Current snapshot (2026-12-23 — authoritative)
 
