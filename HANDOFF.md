@@ -17,11 +17,22 @@
 
 ## PySide6 desktop UI port-back (2026-12-24 — latest)
 
+- **GUI feature wave (#11/#16/#16a/#20)**: inventory toolbar converted from
+  long button rows to compact dropdown sets (**Databases ▾ / Sync ▾ /
+  Product ▾ / Tools ▾ / Categories ▾ / Audit ▾ / Columns ▾** + **Bulk ▾** on
+  the search row) while retaining QAction-compatible attributes for callers;
+  multi-select bulk actions (Export selected CSV/JSON, Mark/Clear
+  discontinued, dynamic Set-category submenu, Move to, right-click menu);
+  inline cell editing with `suiteqt.widgets.InlineEditDelegate` (double-click
+  SRP/Cost/Qty validates via inventory_db; Details… stays for complex edits);
+  shared Settings dialog (`suiteqt/preferences.py`, Help → Settings… / Ctrl+,)
+  with light/dark/system theme, table font size, default aisle, auto-refresh
+  interval, confirm-before-delete and auto-sync prefs; theme palettes/QSS swap
+  in place. Tests: `inventory_qt` 186, `suiteqt` 51.
 - **Compact toolbar**: discontinued flag lives only in the product edit dialog;
-  main-screen qty `+1/-1` buttons and the redundant Tools dropdown were
-  removed. Search, Category selector, Re-lookup and Delete share one row;
-  Undo, Data quality, Populate from CoPOS, Move to, Add/Manage categories,
-  Price batches and Category changes are direct toolbar buttons.
+  main-screen qty `+1/-1` buttons were removed. Search, Category selector,
+  Re-lookup, Delete and Bulk share one row; tool actions live in grouped
+  dropdown menus.
 - **Table UX + parity fixes**: status pills (inventory Status column),
   Columns menu (show/hide/reorder/reset with QSettings), sticky UPC column,
   Ctrl+C/copy context menu, non-blocking toasts, FlowLayout toolbar wrap,
@@ -38,7 +49,7 @@
   info / Low stock / Discontinued); unsaved-change guard on Details; Help→
   Health & diagnostics (copyable local report); sticky first-column overlay only
   after horizontal scrolling (no header/selection seam at offset 0); File→Recent databases. Tests:
-  `inventory_qt` 183, `suiteqt` 45.
+  `inventory_qt` 183, `suiteqt` 45 (now 186 / 51 after the GUI feature wave).
 - **Typography follows the desktop**: `suiteqt/theme.py` reads GNOME
   `font-name` / `monospace-font-name` / `text-scaling-factor` via `gsettings`
   and derives every QSS/inline font size from the effective base size (so a
