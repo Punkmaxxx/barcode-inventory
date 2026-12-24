@@ -28,7 +28,12 @@
   shared Settings dialog (`suiteqt/preferences.py`, Help → Settings… / Ctrl+,)
   with light/dark/system theme, table font size, default aisle, auto-refresh
   interval, confirm-before-delete and auto-sync prefs; theme palettes/QSS swap
-  in place. Tests: `inventory_qt` 186, `suiteqt` 51.
+  in place. **Contrast/log polish:** dark-mode secondary/disabled text and
+  pill/row-tint colors are brighter and registered for live light/dark swaps
+  (`register_theme_variants`, dynamic tag tint lookup, QSS stat/pill
+  objectNames); Activity Log collapses via Hide log / Show log (persisted
+  `ui/inventory/log_collapsed`) while still recording. Tests:
+  `inventory_qt` 188, `suiteqt` 53.
 - **Compact toolbar**: discontinued flag lives only in the product edit dialog;
   main-screen qty `+1/-1` buttons were removed. Search, Category selector,
   Re-lookup, Delete and Bulk share one row; tool actions live in grouped
