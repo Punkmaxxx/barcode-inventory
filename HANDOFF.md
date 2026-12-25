@@ -17,6 +17,7 @@
 
 ## PySide6 desktop UI port-back (2026-12-24 — latest)
 
+- **PLU suffix cross-check for zero-padded UPCs (2026-12-24):** Populate from CoPOS (desktop Qt/Tk + web `/inventory/`) and CoPOS Bridge lookup/import/amend now translate zero-padded PLU-style UPCs (5+ leading zeros) by checking the last 3–6 digits against CoPOS code/alt_code (`000000050128 → 50128 POTATO SALAD`, `000000050111 → 50111 TURKEY & BRIE SANDWICH`; `.PLU` forms included). `match_method` is `plu_suffix`; the desktop and web Populate dialogs show **Matched via PLU suffix cross-check (last 3–6 digits)**; bulk/amend matching keeps already-identified rows safe and skips ambiguous suffix collisions. Production lookup verified live (`000000050128` → matched / `plu_suffix` / POTATO SALAD); Web Worker **`8edeae1f-91ce-469e-a2e0-4b45f20a9e5c`**, shell **v55**. Tests: bridge **58/58 + integration 1 = 59**, web **122/122**, sim **43/43**, inventory Qt **189/189** / Tk **176/176**.
 - **Modern-minimal Graphite + Teal UI refresh (2026-12-24):** replaced the
   macOS/iOS look across all local Qt apps via shared `suiteqt/theme.py`:
   neutral graphite/slate surfaces + restrained teal accent, semantic status
@@ -55,7 +56,7 @@
   (Open Food/Beauty/Pet/Products Facts, UPCitemdb, OpenGtinDB, Open Library);
   the web lookup chain (6 configured) verified 5 live providers (4 Open * Facts +
   UPCitemdb) and Open Library unit coverage. Tests: inventory Qt **189/189**,
-  Tk **176/176**, suiteqt **54/54**, web **119/119**.
+  Tk **176/176**, suiteqt **54/54**, web **122/122** (including the zero-padded PLU suffix cross-check tests).
 - **Details dialog simplification + external URL fix (2026-12-24):**
   `ProductDetailsDialog` and legacy `DetailPopover` now omit the **Allergens**,
   **Ingredients**, and **Nutrition (JSON)** inputs (`nutriments` validation
