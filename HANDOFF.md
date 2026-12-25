@@ -17,6 +17,22 @@
 
 ## PySide6 desktop UI port-back (2026-12-24 — latest)
 
+- **Modern-minimal Graphite + Teal UI refresh (2026-12-24):** replaced the
+  macOS/iOS look across all local Qt apps via shared `suiteqt/theme.py`:
+  neutral graphite/slate surfaces + restrained teal accent, semantic status
+  colours only, flat 1px cards with 8px radius, 6px controls/pills, clean
+  regular-weight controls (primary 500, KPI values 600), compact combobox
+  drop-down styling, and a paletted color-scheme hint so native OS title bars
+  match light/dark app theme. Dialog action rows (`suiteqt.dialogs.button_row`)
+  now wrap via `FlowLayout` (left/right/center aware); Barcode Inventory
+  Product Details groups **Re-lookup / Image / GS1 lookup** with destructive
+  **Delete product** on the tools row and right-aligns **Close / Save changes /
+  Save & close** below. `suiteqt.ui_font`/`mono_font` accept an optional
+  `weight`; status pills use medium weight. Legacy Tk UIs share the updated
+  Graphite + Teal light palette and regular-weight buttons; CoPOS Sim keeps
+  its deliberate blue-screen terminal skin. Tests: inventory Qt 189/189,
+  suiteqt 54/54, spoilage Qt 53/53, bridge Qt 40/40, sim Qt 39/39, staging
+  375/375.
 - **Compact non-bold buttons (2026-12-24):** shared `suiteqt/theme.py` now
   sizes `QPushButton`/`QToolButton` explicitly at `0.84×` the active system
   font with weight 400 (primary 500), 4×9px padding and 6px radius so button
@@ -24,7 +40,7 @@
   so Qt renders the literal `&` instead of a mnemonic underline. Verified
   screenshot: all seven Product Details action labels visible without clipping.
   Tests unchanged: inventory Qt 189, suiteqt 54, spoilage Qt 53, bridge Qt 40,
-  sim Qt 39, staging 374/374.
+  sim Qt 39, staging 375/375.
 - **Bulk manually-populated context actions + scanner/lookup audit (2026-12-24):**
   Product ▾ and Bulk ▾ menus plus the product-table right-click menu now include
   **Mark manually populated** / **Clear manually populated** (bulk-friendly for
@@ -774,7 +790,7 @@ scanner (HID keyboard) ──▶ scanner_app.py (Tk GUI)  ─┐
 | File | Purpose |
 |---|---|
 | `inventory_db.py` | Core layer: `InventoryDB` (SQLite CRUD, scan recording, stats, `import_product`, `replace_products`, `update_cloud_meta`), `DatabaseRegistry` (labeled databases), `CategoryRegistry`, `lookup_chain` (7 providers), `infer_category`, `normalize_brand`, `to_english_measures`, GTIN validation (`is_valid_gtin`), `slugify`/`display_label` |
-| `scanner_app.py` | Tkinter GUI: macOS-inspired styling (`setup_mac_style`), scanner-burst detection (`is_rapid_sequence`), product table with alternating rows, `DetailPopover` (macOS-style details popup with nutrition JSON and optional Pillow thumbnail), database dropdown, export dropdown menu, Sync Data dialog, Live Mode, background cloud-sync status/events |
+| `scanner_app.py` | Desktop GUI launcher: PySide6 (Qt 6) UI with modern-minimal Graphite + Teal theme; legacy Tk `DetailPopover` escape hatch shares the light palette; scanner-burst detection, product table, database switching, Audit modes, Sync Data dialog, Live Mode, background cloud-sync status, export |
 | `cloud_sync.py` | Desktop ↔ shared D1 catalog sync: additive push/pull/merge, backed-up wipe refresh, sync state + outbox persistence helpers (`reset_sync_state_after_wipe`) |
 | `cloud_agent.py` | Background local-mode auto-pull + outbox adapter (`CloudAgent`, `SyncedInventoryDB`) |
 | `barcode_scanner.py` | CLI: interactive prompt, one-shot/batch codes, `--stats`, `--search`, `--export`, `--databases`, `--label`, `--db` |
