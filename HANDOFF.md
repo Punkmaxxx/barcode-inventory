@@ -17,6 +17,14 @@
 
 ## PySide6 desktop UI port-back (2026-12-24 — latest)
 
+- **Compact non-bold buttons (2026-12-24):** shared `suiteqt/theme.py` now
+  sizes `QPushButton`/`QToolButton` explicitly at `0.84×` the active system
+  font with weight 400 (primary 500), 4×9px padding and 6px radius so button
+  labels fit their dialog/toolbar space; Product Details uses `Save && close`
+  so Qt renders the literal `&` instead of a mnemonic underline. Verified
+  screenshot: all seven Product Details action labels visible without clipping.
+  Tests unchanged: inventory Qt 189, suiteqt 54, spoilage Qt 53, bridge Qt 40,
+  sim Qt 39, staging 374/374.
 - **Bulk manually-populated context actions + scanner/lookup audit (2026-12-24):**
   Product ▾ and Bulk ▾ menus plus the product-table right-click menu now include
   **Mark manually populated** / **Clear manually populated** (bulk-friendly for
