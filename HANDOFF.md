@@ -17,6 +17,21 @@
 
 ## PySide6 desktop UI port-back (2026-12-24 — latest)
 
+- **Bulk manually-populated context actions + scanner/lookup audit (2026-12-24):**
+  Product ▾ and Bulk ▾ menus plus the product-table right-click menu now include
+  **Mark manually populated** / **Clear manually populated** (bulk-friendly for
+  one row or a multi-selection). Desktop Qt and legacy Tk both route through
+  `update_fields` (undo history, activity log, conflict/CAS checks, cloud sync,
+  exports), preserve `lookup_status` and quantity, and immediately restyle the
+  `not-found` highlight; legacy Tk adds a `<Button-3>` tree context menu. Added
+  a real keyboard-burst integration test (`QTest.keyClicks` on the focused table)
+  proving HID bursts queue into the current aisle database's persisted FIFO
+  queue, survive an aisle switch, and a focused scan-entry Enter still records
+  exactly one row. Live probes verified all **7** desktop lookup providers
+  (Open Food/Beauty/Pet/Products Facts, UPCitemdb, OpenGtinDB, Open Library);
+  the web lookup chain (6 configured) verified 5 live providers (4 Open * Facts +
+  UPCitemdb) and Open Library unit coverage. Tests: inventory Qt **189/189**,
+  Tk **176/176**, suiteqt **54/54**, web **119/119**.
 - **Details dialog simplification + external URL fix (2026-12-24):**
   `ProductDetailsDialog` and legacy `DetailPopover` now omit the **Allergens**,
   **Ingredients**, and **Nutrition (JSON)** inputs (`nutriments` validation
@@ -27,8 +42,9 @@
   Spoilage check deep-link callback; external URLs go to the injected URL
   opener or system browser, while `open_spoilage_check()` remains the only
   caller of `open_link_callback`. Web `/inventory/` product modal omits the
-  same three fields. Tests: inventory Qt **188/188**, Tk **173/173**, web
-  **119/119** (`ui-parity.test.mjs` asserts the legacy modal inputs are gone).
+  same three fields. Tests: inventory Qt **189/189**, Tk **176/176**, suiteqt
+  **54/54**, web **119/119** (`ui-parity.test.mjs` asserts the legacy modal
+  inputs are gone).
 - **GUI feature wave (#11/#16/#16a/#20)**: inventory toolbar converted from
   long button rows to compact dropdown sets (**Databases ▾ / Sync ▾ /
   Product ▾ / Tools ▾ / Categories ▾ / Audit ▾ / Columns ▾** + **Bulk ▾** on
@@ -103,8 +119,8 @@
   `main()` (`ensure_demo_databases` remains available for explicit temp/demo
   folders; `prepare_demo.py` copies into git-ignored `data/`).
 - **Tests (2026-12-24, all green):** legacy/data `test_inventory.py`
-  **172/172** (`xvfb-run -a python3 -m unittest test_inventory -q`);
-  `inventory_qt/tests` **183/183**; `suiteqt/tests` **45/45** (offscreen, temp
+  **176/176** (`xvfb-run -a python3 -m unittest test_inventory -q`);
+  `inventory_qt/tests` **189/189**; `suiteqt/tests` **54/54** (offscreen, temp
   synthetic data, no network, no real store data):
   `QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s inventory_qt/tests -q`
   and `… -s suiteqt/tests -q` (run with the PySide6 venv interpreter).
