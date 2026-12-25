@@ -17,8 +17,9 @@
 
 ## PySide6 desktop UI port-back (2026-12-24 — latest)
 
-- **Lookup queue pill + online lookup default restored (2026-12-25):** the Qt header status strip now shows pending work as a prominent teal pill (`Lookup queue: <Database> — N pending`, or `Lookup queue: N pending (Dairy 1 · Default 2)` across aisles; hover tooltip lists each aisle's pending count), replacing the muted plain text, so re-lookup batches are visible again. The Qt CLI also defaults to the **online lookup chain** like the legacy Tk app; `--offline` disables network lookups and `--online` remains accepted for compatibility. Root cause of the missing queue on the 117-product `bulk.db` re-lookup (all attempted at 14:59:18–20 in ~2s with blank titles / offline stub): the Qt CLI defaulted to `offline_lookup_provider`, so jobs finished before the 120 ms UI poll timer ever painted the queue label. Tests: inventory Qt **189/189** (parser defaults + queue pill styling updated), staging 375/375.
-- **PLU suffix cross-check for zero-padded UPCs (2026-12-24):** Populate from CoPOS (desktop Qt/Tk + web `/inventory/`) and CoPOS Bridge lookup/import/amend now translate zero-padded PLU-style UPCs (5+ leading zeros) by checking the last 3–6 digits against CoPOS code/alt_code (`000000050128 → 50128 POTATO SALAD`, `000000050111 → 50111 TURKEY & BRIE SANDWICH`; `.PLU` forms included). `match_method` is `plu_suffix`; the desktop and web Populate dialogs show **Matched via PLU suffix cross-check (last 3–6 digits)**; bulk/amend matching keeps already-identified rows safe and skips ambiguous suffix collisions. Production lookup verified live (`000000050128` → matched / `plu_suffix` / POTATO SALAD); Web Worker **`8edeae1f-91ce-469e-a2e0-4b45f20a9e5c`**, shell **v55**. Tests: bridge **58/58 + integration 1 = 59**, web **122/122**, sim **43/43**, inventory Qt **189/189** / Tk **176/176**.
+- **Not found hidden/view toggle + unknown-last sorting (2026-12-25):** unknown products (`lookup_status` not `found`, `manually_populated=0`) are hidden from the normal inventory table and isolated via **Product ▾ → Show not found products (N)** (checkable) or the **Not found (N)** quick-filter chip; counts reflect the current search, state persists in `quick_filters`, Clear filters restores the normal view. In-flight scans and Audit catalog mode keep unknowns visible (new scan highlights intact); manual-populated rows count as normal; all-databases view supports the toggle. `sort_rows` groups unknown/no-info rows after identified rows in both directions so blank titles never top the sort. Tests: inventory Qt **190/190** (`TestNotFoundVisibility`, updated filter/UI tests), staging **376/376**, web **122/122** (same quick-filter toggle + unknown-last sort in `/inventory/`).
+- **Lookup queue pill + online lookup default restored (2026-12-25):** the Qt header status strip now shows pending work as a prominent teal pill (`Lookup queue: <Database> — N pending`, or `Lookup queue: N pending (Dairy 1 · Default 2)` across aisles; hover tooltip lists each aisle's pending count), replacing the muted plain text, so re-lookup batches are visible again. The Qt CLI also defaults to the **online lookup chain** like the legacy Tk app; `--offline` disables network lookups and `--online` remains accepted for compatibility. Root cause of the missing queue on the 117-product `bulk.db` re-lookup (all attempted at 14:59:18–20 in ~2s with blank titles / offline stub): the Qt CLI defaulted to `offline_lookup_provider`, so jobs finished before the 120 ms UI poll timer ever painted the queue label. Tests: inventory Qt **190/190** (parser defaults + queue pill styling updated), staging **376/376**.
+- **PLU suffix cross-check for zero-padded UPCs (2026-12-24):** Populate from CoPOS (desktop Qt/Tk + web `/inventory/`) and CoPOS Bridge lookup/import/amend now translate zero-padded PLU-style UPCs (5+ leading zeros) by checking the last 3–6 digits against CoPOS code/alt_code (`000000050128 → 50128 POTATO SALAD`, `000000050111 → 50111 TURKEY & BRIE SANDWICH`; `.PLU` forms included). `match_method` is `plu_suffix`; the desktop and web Populate dialogs show **Matched via PLU suffix cross-check (last 3–6 digits)**; bulk/amend matching keeps already-identified rows safe and skips ambiguous suffix collisions. Production lookup verified live (`000000050128` → matched / `plu_suffix` / POTATO SALAD); Web Worker **`8edeae1f-91ce-469e-a2e0-4b45f20a9e5c`**, shell **v55**. Tests: bridge **58/58 + integration 1 = 59**, web **122/122**, sim **43/43**, inventory Qt **190/190** / Tk **176/176**.
 - **Modern-minimal Graphite + Teal UI refresh (2026-12-24):** replaced the
   macOS/iOS look across all local Qt apps via shared `suiteqt/theme.py`:
   neutral graphite/slate surfaces + restrained teal accent, semantic status
@@ -42,7 +43,7 @@
   so Qt renders the literal `&` instead of a mnemonic underline. Verified
   screenshot: all seven Product Details action labels visible without clipping.
   Tests unchanged: inventory Qt 189, suiteqt 54, spoilage Qt 53, bridge Qt 40,
-  sim Qt 39, staging 375/375.
+  sim Qt 39, staging **376/376**.
 - **Bulk manually-populated context actions + scanner/lookup audit (2026-12-24):**
   Product ▾ and Bulk ▾ menus plus the product-table right-click menu now include
   **Mark manually populated** / **Clear manually populated** (bulk-friendly for
@@ -56,7 +57,7 @@
   exactly one row. Live probes verified all **7** desktop lookup providers
   (Open Food/Beauty/Pet/Products Facts, UPCitemdb, OpenGtinDB, Open Library);
   the web lookup chain (6 configured) verified 5 live providers (4 Open * Facts +
-  UPCitemdb) and Open Library unit coverage. Tests: inventory Qt **189/189**,
+  UPCitemdb) and Open Library unit coverage. Tests: inventory Qt **190/190**,
   Tk **176/176**, suiteqt **54/54**, web **122/122** (including the zero-padded PLU suffix cross-check tests).
 - **Details dialog simplification + external URL fix (2026-12-24):**
   `ProductDetailsDialog` and legacy `DetailPopover` now omit the **Allergens**,
@@ -68,7 +69,7 @@
   Spoilage check deep-link callback; external URLs go to the injected URL
   opener or system browser, while `open_spoilage_check()` remains the only
   caller of `open_link_callback`. Web `/inventory/` product modal omits the
-  same three fields. Tests: inventory Qt **189/189**, Tk **176/176**, suiteqt
+  same three fields. Tests: inventory Qt **190/190**, Tk **176/176**, suiteqt
   **54/54**, web **119/119** (`ui-parity.test.mjs` asserts the legacy modal
   inputs are gone).
 - **GUI feature wave (#11/#16/#16a/#20)**: inventory toolbar converted from
@@ -146,7 +147,7 @@
   folders; `prepare_demo.py` copies into git-ignored `data/`).
 - **Tests (2026-12-24, all green):** legacy/data `test_inventory.py`
   **176/176** (`xvfb-run -a python3 -m unittest test_inventory -q`);
-  `inventory_qt/tests` **189/189**; `suiteqt/tests` **54/54** (offscreen, temp
+  `inventory_qt/tests` **190/190**; `suiteqt/tests` **54/54** (offscreen, temp
   synthetic data, no network, no real store data):
   `QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s inventory_qt/tests -q`
   and `… -s suiteqt/tests -q` (run with the PySide6 venv interpreter).
