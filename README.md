@@ -12,7 +12,7 @@ UI (`--legacy-tk` / `GROCERY_UI=tk`), and a **terminal CLI**
 ## Local↔web UI/feature parity wave (2026-12-28 — latest)
 
 - **Desktop Qt:** Product ▾ now includes **+1 Qty** and **−1 Qty** beside **Edit quantity in bulk…** (matching the web Product menu), enabled with the same selected-row/write permission gate. Tests: inventory Qt **194/194** (upstream and staging); slim override synced.
-- **Web `/inventory/`:** bulk category change is now easy to reach — search-row **Category:** select and **Bulk ▾ → Set category** list apply the category to all selected products; **+ Add product…** manual modal backed by new `POST /api/inventory/products`; **Tools ▾ → Populate from CoPOS…** moved under Tools to match desktop; menus ordered **Databases/Sync/Product/Tools/Categories/Audit**; Audit adds **Reset audit marks**; product/source controls congruent. Web tests **155/155**; Worker **`18c924b1-1cf8-4539-8c6e-a41822248736`**, shell **`spoiled-rotten-shell-v70`** (slim **`groceryslim-shell-v19`**).
+- **Web `/inventory/`:** bulk category change is now easy to reach — search-row **Category:** select and **Bulk ▾ → Set category** list apply the category to all selected products; **+ Add product…** manual modal backed by new `POST /api/inventory/products`; **Tools ▾ → Populate from CoPOS…** moved under Tools to match desktop; menus ordered **Databases/Sync/Product/Tools/Categories/Audit**; Audit adds **Reset audit marks**; product/source controls congruent. Web tests **155/155**; Worker **`10be5344-820d-4e05-87ce-04f721add868`**, shell **`spoiled-rotten-shell-v71`** (slim **`groceryslim-shell-v20`**).
 
 ## PySide6 desktop UI (default)
 

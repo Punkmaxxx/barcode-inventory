@@ -18,7 +18,7 @@
 ## Local↔web parity wave (2026-12-28 — latest)
 
 - **Desktop Qt:** Product ▾ gains **+1 Qty** / **−1 Qty** beside **Edit quantity in bulk…** (same selection + write permission gate; `_adjust_qty` preserves stock split/undo/activity/parity). Tests inventory Qt **194/194**; staging inventory **194/194**; slim override has the same actions.
-- **Web `/inventory/`:** bulk category editing in search row (**Category:** select + **Bulk ▾ → Set category** list), **+ Add product…** manual add modal + `POST /api/inventory/products` (`handleCreateProduct`), **Populate from CoPOS…** under **Tools ▾** with desktop menu ordering, **Reset audit marks**; web tests **155/155** (includes new simulator parity tests). Worker **`18c924b1-1cf8-4539-8c6e-a41822248736`**, shell **`spoiled-rotten-shell-v70`** (slim **`groceryslim-shell-v19`**); live marker verification and unauth route 401 checks completed; no D1 migration.
+- **Web `/inventory/`:** bulk category editing in search row (**Category:** select + **Bulk ▾ → Set category** list), **+ Add product…** manual add modal + `POST /api/inventory/products` (`handleCreateProduct`), **Populate from CoPOS…** under **Tools ▾** with desktop menu ordering, **Reset audit marks**; web tests **155/155** (includes new simulator parity tests). Worker **`10be5344-820d-4e05-87ce-04f721add868`**, shell **`spoiled-rotten-shell-v71`** (slim **`groceryslim-shell-v20`**); live marker verification and unauth route 401 checks completed; no D1 migration.
 
 ## PLU reference prefix cross-check (2026-12-28 — latest)
 
