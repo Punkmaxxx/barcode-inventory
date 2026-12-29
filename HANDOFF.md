@@ -3,6 +3,12 @@
 > Read this first if you are taking over this project. It captures the current
 > state, how to run things, the traps, and what is worth doing next.
 
+## Duplicates: multi-select delete + aisle-first keeper (2026-12-29 — latest)
+
+- **Qt + Tk Data quality → Duplicates multi-select:** the duplicates table now supports extended selection (Ctrl/Shift-click or drag). **Remove selected duplicates…** shows one confirmation listing the selected rows (first 20 plus a count) and deletes all selected copies in one batch, logging each `Data quality: removed duplicate …`, queuing cloud deletes for non-current databases, and reloading the report once. Single-selection actions (`Open product`, `Set keeper`, `Fill blank fields…`, `Move to aisle…`) stay enabled only for exactly one selected row; with multiple selected only removal is enabled. Existing single-row removal behavior/return shape is unchanged.
+- **Keeper no longer assumes Default:** `data_quality.analyze_products` (Python) and `analyzeProducts` (web JS) now attach `keeper_slug` chosen by `choose_duplicate_keeper`: real aisle database over `default` first (Default is staging, even if it has more data/stock), then a stocked row, metadata completeness and quantity. Qt, Tk and web inventory duplicate tables use `keeper_slug` before the old row-0 fallback; manual **Set keeper** still overrides.
+- **Tests:** Tk `test_inventory.py` **180/180** (`xvfb-run`; new `test_duplicate_keeper_prefers_aisle_over_default_even_when_default_has_more_data`), PySide6 `inventory_qt` **196/196** (new aisle-keeper + multi-row delete tests in `test_dq_ui.py`); spoilage web **163/163** (+ keeper test). No migration.
+
 ## Project at a glance
 
 | | |
