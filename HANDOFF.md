@@ -15,6 +15,11 @@
 | **Owner** | Punkmaxxx |
 | **Entry points** | `scanner_app.py` (GUI), `barcode_scanner.py` (CLI) |
 
+## Local↔web parity wave (2026-12-28 — latest)
+
+- **Desktop Qt:** Product ▾ gains **+1 Qty** / **−1 Qty** beside **Edit quantity in bulk…** (same selection + write permission gate; `_adjust_qty` preserves stock split/undo/activity/parity). Tests inventory Qt **194/194**; staging inventory **194/194**; slim override has the same actions.
+- **Web `/inventory/`:** bulk category editing in search row (**Category:** select + **Bulk ▾ → Set category** list), **+ Add product…** manual add modal + `POST /api/inventory/products` (`handleCreateProduct`), **Populate from CoPOS…** under **Tools ▾** with desktop menu ordering, **Reset audit marks**; web tests **155/155** (includes new simulator parity tests). Worker **`18c924b1-1cf8-4539-8c6e-a41822248736`**, shell **`spoiled-rotten-shell-v70`** (slim **`groceryslim-shell-v19`**); live marker verification and unauth route 401 checks completed; no D1 migration.
+
 ## PLU reference prefix cross-check (2026-12-28 — latest)
 
 - **What changed:** Populate from CoPOS and every CoPOS database import now recognise scale-style zero-padded UPCs where the local barcode carries one trailing check/sequence digit after the CoPOS PLU: `000000800235 → 80023`, `000000506670 → 50667` (significant 4/6/8-digit forms drop the last digit; existing last-3–6-digit and full stripped candidates remain). Shared logic lives in `../copos-bridge/normalize.py` and is used by desktop Populate lookup (Tk `copos_populate_ui.py` + Qt `inventory_qt/copos_populate_qt.py`), bulk imports, counts compare/apply, daily movement and Amend CoPOS DB.
